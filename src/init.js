@@ -14,7 +14,7 @@ if (group) {
       if (m.type) continue;
       const key = w.id + '/' + m.id;
       if (!(group.libraries || []).some((l) => l.key === key)) {
-        group.libraries.push({ key, widgetId: w.id, moduleId: m.id, group: group.slug || '', name: `${w.title} · ${m.title}`, collection: 'movies', enabled: true, params: {}, order: group.libraries.length });
+        group.libraries.push({ key, widgetId: w.id, moduleId: m.id, group: group.slug || '', name: `${w.title} · ${m.title}`, collection: 'mixed', enabled: true, params: {}, order: group.libraries.length });
       }
     }
   }

@@ -177,7 +177,7 @@ async function handle(req, res, p, url, ctx) {
         group.libraries.push({
           key, widgetId, moduleId: m.id, group: group.slug || '',
           name: `${meta.title} · ${m.title}`,
-          collection: 'movies', enabled: true, params: {}, order: group.libraries.length,
+          collection: 'mixed', enabled: true, params: {}, order: group.libraries.length,
         });
       }
     }
