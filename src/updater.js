@@ -109,6 +109,10 @@ async function checkForUpdate({ dataDir, currentVersion: ver }) {
     changelog: changelog.slice(0, 20000),
     checkedAt: Date.now(),
   };
+  // 上一次更新已完成/失败时，重新检查成功后清掉旧状态，避免面板继续显示旧失败框
+  if (['failed', 'success', 'done'].includes(st.status)) {
+    Object.assign(next, { status: 'idle', phase: '', percent: 0, message: '', log: [], startedAt: 0, finishedAt: 0, rolledBack: false });
+  }
   writeState(dataDir, next);
   return publicSnapshot(dataDir, ver);
 }
