@@ -196,6 +196,11 @@ fi
 SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 $SUDO chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/data" "$INSTALL_DIR/widgets" "$INSTALL_DIR/.env"
 $SUDO chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/src" "$INSTALL_DIR/lib"
+[ -d "$INSTALL_DIR/test" ] && $SUDO chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/test" || true
+for f in package.json VERSION CHANGELOG.md README.md install.sh Dockerfile docker-compose.yml docker-entrypoint.sh; do
+  [ -f "$INSTALL_DIR/$f" ] && $SUDO chown "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/$f"
+done
+$SUDO chown "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR"
 
 # 首次初始化配置（生成 config.json 与 admin 账号）
 if [ ! -f "$INSTALL_DIR/data/config.json" ]; then

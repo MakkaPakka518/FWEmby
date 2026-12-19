@@ -92,6 +92,19 @@ function copyTree(src, dst) {
     else if (e.isFile()) { fs.mkdirSync(path.dirname(d), { recursive: true }); fs.copyFileSync(s, d); }
   }
 }
+// 就地替换目录内容（保留顶层目录本身），避免安装目录归属 root 时无法 rmdir/rename 顶层目录
+function copyDirInPlace(src, dst) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const e of fs.readdirSync(dst, { withFileTypes: true })) {
+    fs.rmSync(path.join(dst, e.name), { recursive: true, force: true });
+  }
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, e.name);
+    const d = path.join(dst, e.name);
+    if (e.isDirectory()) copyTree(s, d);
+    else if (e.isFile()) { fs.copyFileSync(s, d); }
+  }
+}
 
 const REPLACE_FILES = ['package.json', 'VERSION', 'CHANGELOG.md', 'README.md', 'install.sh', 'Dockerfile', 'docker-compose.yml', 'docker-entrypoint.sh'];
 const REPLACE_DIRS = ['src', 'lib', 'test'];
@@ -117,7 +130,7 @@ function backupCurrent() {
 function restore(dir) {
   for (const d of REPLACE_DIRS) {
     const src = path.join(dir, d);
-    if (fs.existsSync(src)) copyTree(src, path.join(installDir, d));
+    if (fs.existsSync(src)) copyDirInPlace(src, path.join(installDir, d));
   }
   for (const f of REPLACE_FILES) {
     const src = path.join(dir, f);
@@ -128,7 +141,7 @@ function restore(dir) {
 function applyNew(srcDir) {
   for (const d of REPLACE_DIRS) {
     const s = path.join(srcDir, d);
-    if (fs.existsSync(s)) copyTree(s, path.join(installDir, d));
+    if (fs.existsSync(s)) copyDirInPlace(s, path.join(installDir, d));
   }
   for (const f of REPLACE_FILES) {
     const s = path.join(srcDir, f);
