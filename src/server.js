@@ -343,7 +343,16 @@ const server = http.createServer(async (req, res) => {
       }
       return send(res, 200, out.slice(0, limit));
     }
-    if (/^\/Users\/[^/]+\/Items\/Resume$/.test(p) || p === '/Shows/NextUp') return send(res, 200, queryResult([], 0, 0));
+    if (/^\/Users\/[^/]+\/Items\/Resume$/.test(p)) {
+      const start = Math.max(0, Number(full.searchParams.get('StartIndex') || 0));
+      const limit = Math.min(100, Math.max(1, Number(full.searchParams.get('Limit') || 20)));
+      return send(res, 200, await resumeFor(ctx, uid, start, limit));
+    }
+    if (p === '/Shows/NextUp') {
+      const start = Math.max(0, Number(full.searchParams.get('StartIndex') || 0));
+      const limit = Math.min(100, Math.max(1, Number(full.searchParams.get('Limit') || 20)));
+      return send(res, 200, await nextUpFor(ctx, uid, start, limit));
+    }
     if (/^\/Users\/[^/]+\/Suggestions$/.test(p)) return send(res, 200, queryResult([], 0, 0));
 
     // 搜索
@@ -456,6 +465,13 @@ const server = http.createServer(async (req, res) => {
       const streams = await loadResource(lib, epLink, epNumber);
       if (!streams.length) return send(res, 200, { MediaSources: [], PlaySessionId: crypto.randomUUID().replace(/-/g, '') });
       const probes = await Promise.all(streams.map((s) => probeHls(s.url, s.customHeaders || s.headers || {}).catch(() => null)));
+      const probedDuration = probes.find((x) => x && x.duration);
+      if (probedDuration) {
+        const d = { ...(userDB.get(uid + '|' + m[1]) || {}) };
+        d.RunTimeTicks = Math.round(probedDuration.duration * E.TICKS);
+        userDB.set(uid + '|' + m[1], d);
+        persistUserData();
+      }
       const sources = streams.map((s, i) => E.mediaSourceFor(m[1], s, probes[i], ctx));
       return send(res, 200, {
         MediaSources: sources.map(({ _headers, _sourceUrl, ...rest }) => rest),
@@ -488,11 +504,28 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/Sessions/Playing')) {
       let body = {};
       try { body = await readBody(req); } catch {}
-      const id = body.ItemId;
+      const id = body.ItemId || body.Itemid;
       if (id) {
         const d = { ...(userDB.get(uid + '|' + id) || {}) };
-        if (body.PositionTicks != null) d.PlaybackPositionTicks = body.PositionTicks;
-        if (p.endsWith('/Stopped')) { d.Played = true; d.LastPlayedDate = new Date().toISOString(); d.PlayCount = (d.PlayCount || 0) + 1; }
+        const now = new Date().toISOString();
+        if (body.PositionTicks != null) d.PlaybackPositionTicks = Number(body.PositionTicks) || 0;
+        d.LastActivityDate = Date.now();
+        if (p.endsWith('/Stopped')) {
+          d.LastPlayedDate = now;
+          const rt = Number(d.RunTimeTicks || 0);
+          const pos = Number(d.PlaybackPositionTicks || 0);
+          // 接近片尾（>=90%）才记为已看完；中途停止保留观看进度用于“继续观看”
+          const explicitPlayed = body.Played === true || (body.PlayState && body.PlayState.Played === true);
+          if (explicitPlayed || (rt > 0 && pos >= rt * 0.9)) {
+            d.Played = true; d.PlaybackPositionTicks = 0;
+            d.PlayCount = (d.PlayCount || 0) + 1;
+          } else if (pos > 0) {
+            d.Played = false;
+          }
+        } else if (!p.endsWith('/Stopped')) {
+          d.LastPlayedDate = now;
+          if (body.PlayState && body.PlayState.Played === true) { d.Played = true; d.PlaybackPositionTicks = 0; }
+        }
         userDB.set(uid + '|' + id, d);
         persistUserData();
       }
@@ -504,6 +537,8 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET') return send(res, 200, E.userData(m[1], uid, userDB));
       const body = await readBody(req);
       const d = { ...(userDB.get(uid + '|' + m[1]) || {}), ...body };
+      if (body.Played === true) { d.PlaybackPositionTicks = 0; d.PlayCount = Math.max(1, d.PlayCount || 1); d.LastPlayedDate = new Date().toISOString(); }
+      d.LastActivityDate = Date.now();
       userDB.set(uid + '|' + m[1], d);
       persistUserData();
       return send(res, 200, E.userData(m[1], uid, userDB));
@@ -513,7 +548,8 @@ const server = http.createServer(async (req, res) => {
       const d = { ...(userDB.get(uid + '|' + id) || {}) };
       if (m[1] === 'FavoriteItems') { d.IsFavorite = method !== 'DELETE'; if (d.IsFavorite) d.FavoriteAt = Date.now(); }
       else if (method === 'DELETE') { d.Played = false; d.PlaybackPositionTicks = 0; }
-      else { d.Played = true; d.PlayCount = (d.PlayCount || 0) + 1; d.LastPlayedDate = new Date().toISOString(); }
+      else { d.Played = true; d.PlaybackPositionTicks = 0; d.PlayCount = (d.PlayCount || 0) + 1; d.LastPlayedDate = new Date().toISOString(); }
+      d.LastActivityDate = Date.now();
       userDB.set(uid + '|' + id, d);
       persistUserData();
       return send(res, 200, E.userData(id, uid, userDB));
@@ -565,6 +601,8 @@ async function handleItems(url, ctx, uid) {
   }
 
   if (filters.has('IsFavorite')) return favoritesFor(ctx, uid, start, limit);
+  if (filters.has('IsResumable')) return resumeFor(ctx, uid, start, limit);
+  if (filters.has('IsPlayed') && !parentId) return playedFor(ctx, uid, start, limit, types);
 
   if (ids.length) {
     const items = [];
@@ -633,6 +671,91 @@ async function favoritesFor(ctx, uid, start, limit) {
   const items = [];
   for (const { id } of ids.slice(0, 200)) {
     try { const it = await itemById(id, ctx, uid); if (it) items.push(it); } catch {}
+  }
+  return queryResult(items.slice(start, start + limit), items.length, start);
+}
+
+// 继续观看：读取用户 UserData 里有播放进度且未看完的条目
+async function resumeFor(ctx, uid, start, limit) {
+  const rows = [];
+  for (const f of store.listFiles()) {
+    if (!f.endsWith('.json')) continue;
+    const id = f.slice(0, -5);
+    if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
+    const d = userDB.get(uid + '|' + id);
+    if (!d || d.Played || !(Number(d.PlaybackPositionTicks) > 0)) continue;
+    rows.push({ id, at: Number(d.LastActivityDate || 0) || Date.parse(d.LastPlayedDate || 0) || 0 });
+  }
+  rows.sort((a, b) => b.at - a.at);
+  const items = [];
+  for (const { id } of rows.slice(0, 200)) {
+    try {
+      const rec = store.getItem(id);
+      if (!rec || rec.kind === 'season') continue;
+      const it = await itemById(id, ctx, uid);
+      if (it) items.push(it);
+    } catch {}
+  }
+  return queryResult(items.slice(start, start + limit), items.length, start);
+}
+
+// 已看记录：返回当前用户标记为已看完的条目
+async function playedFor(ctx, uid, start, limit, types) {
+  const rows = [];
+  for (const f of store.listFiles()) {
+    if (!f.endsWith('.json')) continue;
+    const id = f.slice(0, -5);
+    if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
+    const d = userDB.get(uid + '|' + id);
+    if (!d || !d.Played) continue;
+    rows.push({ id, at: Date.parse(d.LastPlayedDate || '') || Number(d.LastActivityDate || 0) || 0 });
+  }
+  rows.sort((a, b) => b.at - a.at);
+  const items = [];
+  for (const { id } of rows.slice(0, 300)) {
+    try {
+      const rec = store.getItem(id);
+      if (!rec || rec.kind === 'season') continue;
+      const it = await itemById(id, ctx, uid);
+      if (!it) continue;
+      if (types && types.length && !types.includes(it.Type)) continue;
+      items.push(it);
+    } catch {}
+  }
+  return queryResult(items.slice(start, start + limit), items.length, start);
+}
+
+// 下一集：根据已看完的分集，返回同剧下一个未看分集
+async function nextUpFor(ctx, uid, start, limit) {
+  const latest = new Map(); // moduleKey|link -> { index, at, rec }
+  for (const f of store.listFiles()) {
+    if (!f.endsWith('.json')) continue;
+    const id = f.slice(0, -5);
+    if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
+    const d = userDB.get(uid + '|' + id);
+    if (!d || !d.Played) continue;
+    const rec = store.getItem(id);
+    if (!rec || rec.kind !== 'ep') continue;
+    const key = rec.moduleKey + '|' + rec.link;
+    const idx = Number(rec.index || 0);
+    const at = Number(d.LastPlayedDate ? Date.parse(d.LastPlayedDate) : 0) || Number(d.LastActivityDate || 0);
+    const cur = latest.get(key);
+    if (!cur || idx > cur.idx || (idx === cur.idx && at > cur.at)) latest.set(key, { idx, at, rec });
+  }
+  const rows = [...latest.values()].sort((a, b) => b.at - a.at);
+  const items = [];
+  for (const { idx, rec } of rows.slice(0, 100)) {
+    try {
+      const lib = libraryByKey(rec.moduleKey);
+      if (!lib) continue;
+      const detail = await loadDetail(lib, rec.link);
+      const eps = E.flattenEpisodeList(detail);
+      const next = eps.find((x) => x.index > idx && !(userDB.get(uid + '|' + store.putItem({ ...rec, kind: 'ep', index: x.index })) || {}).Played);
+      if (!next) continue;
+      const seriesId = store.putItem({ ...rec, kind: 'item', index: undefined });
+      const srec = store.getItem(seriesId) || { ...rec, id: seriesId, kind: 'item' };
+      items.push(E.episodeItem(srec, detail, next.ep, next.index, ctx, userDB, true));
+    } catch {}
   }
   return queryResult(items.slice(start, start + limit), items.length, start);
 }

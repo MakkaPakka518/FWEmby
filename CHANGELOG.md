@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.10
+- 补齐观看记录与观看进度：实现 `/Users/{uid}/Items/Resume`（继续观看）、`/Users/{uid}/Items?Filters=IsResumable` 与 `Filters=IsPlayed`（已看记录）
+- 播放中上报的 `PositionTicks` 持久化为观看进度，中途停止会保留进度用于继续观看；接近片尾或客户端标记已看后记为已看完并清零进度
+- 实现 `/Shows/NextUp`：根据已看完分集返回同剧下一集
+- 观看进度与收藏一样持久化到 `data/userdata.json`，重启服务不丢失
+
 ## 1.0.9
 - 修复客户端「我的收藏」默认显示整库内容的问题：`/Users/{uid}/Items?Filters=IsFavorite` 现在只返回当前用户真正收藏的条目，收藏数据持久化到 `data/userdata.json`
 - 修复客户端详情页显示“未加载到相关资源 / 缺少资源”的问题：电影、剧集、分集列表统一补全 `MediaSources` 与 `Path`，播放时再解析真实线路
