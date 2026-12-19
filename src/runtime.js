@@ -156,6 +156,18 @@ class WidgetRuntime {
     const fw = ctx.__fw || {};
     const metaObj = fw.meta;
     if (!metaObj || !metaObj.id) throw new Error('缺少 WidgetMetadata（或未定义 id）');
+    // 部分模組的 modules 沒有 id，
+    // 用 functionName+序號合成穩定 id，否則建媒體庫時全部撞成同一個。
+    const seenIds = new Set();
+    (metaObj.modules || []).forEach((m, i) => {
+      if (!m || typeof m !== 'object') return;
+      if (!m.id) m.id = (m.functionName || 'module') + '-' + i;
+      let id = String(m.id);
+      let n = 2;
+      while (seenIds.has(id)) id = String(m.id) + '-' + (n++);
+      m.id = id;
+      seenIds.add(id);
+    });
 
     const entryId = meta.widgetId || metaObj.id;
     const entry = {

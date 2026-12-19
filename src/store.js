@@ -43,10 +43,6 @@ function load() {
     delete config.sources; delete config.libraries; delete config.users;
     changed = true;
   }
-  if (!config.groups.some((g) => (g.slug || '') === '')) {
-    config.groups.unshift({ slug: '', name: '默认分组', serverName: config.serverName || 'FWEmby', serverId: config.serverId || crypto.randomBytes(8).toString('hex'), sources: [], libraries: [], users: [], createdAt: Date.now() });
-    changed = true;
-  }
   for (const g of config.groups) {
     if (g.slug === undefined) g.slug = '';
     if (!g.name) g.name = g.slug || '默认分组';

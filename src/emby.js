@@ -75,8 +75,11 @@ async function fetchImage(url, headers = {}) {
   try { u = new URL(url); } catch { throw new Error('bad image url'); }
   if (!/^https?:$/.test(u.protocol)) throw new Error('bad image scheme');
   if (isPrivateHost(u.hostname)) throw new Error('blocked host');
+  const hdrs = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36', ...headers };
+  // 防盜鏈圖片常要求同站 Referer；模組沒給時用圖片自己的網域當後備
+  if (!Object.keys(hdrs).some((k) => k.toLowerCase() === 'referer')) hdrs.Referer = u.origin + '/';
   const res = await fetch(u, {
-    headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36', ...headers },
+    headers: hdrs,
     redirect: 'follow',
     signal: AbortSignal.timeout(12000),
   });
@@ -135,7 +138,7 @@ function baseFields(item, base, ctx) {
 }
 
 function embyImageUrl(ctx, id, kind, tag) {
-  return `${ctx.serverUrl}/emby/Items/${id}/Images/${kind}/0?tag=${tag || ''}&maxWidth=400`;
+  return `${ctx.serverUrl}/Items/${id}/Images/${kind}/0?tag=${tag || ''}&maxWidth=400`;
 }
 
 // View（虚拟库）
@@ -148,7 +151,7 @@ function viewItem(lib, ctx, udb) {
     Type: 'CollectionFolder',
     CollectionType: lib.collection || 'movies',
     IsFolder: true,
-    ImageTags: {},
+    ImageTags: { Primary: 'lib-' + id },
     BackdropImageTags: [],
     UserData: userData(id, ctx.uid, udb),
   };
@@ -158,7 +161,7 @@ function libraryFolderItem(lib, ctx, udb) {
   const id = store.viewId(lib.key);
   return {
     Name: lib.name, ServerId: ctx.serverId, Id: id, Type: 'CollectionFolder',
-    CollectionType: lib.collection || 'movies', IsFolder: true, ImageTags: {},
+    CollectionType: lib.collection || 'movies', IsFolder: true, ImageTags: { Primary: 'lib-' + id },
     BackdropImageTags: [], UserData: userData(id, ctx.uid, udb),
   };
 }
@@ -250,7 +253,7 @@ function flattenEpisodeList(item) {
 // ---------- MediaSources ----------
 // 列表/详情用的轻量 MediaSource：只指向 FWEmby 自己的代理流地址，真正解析线路延迟到 PlaybackInfo/播放时
 function mediaSourceStub(itemId, ctx, name) {
-  const streamUrl = `${ctx.serverUrl}/emby/Videos/${itemId}/stream?static=true`;
+  const streamUrl = `${ctx.serverUrl}/Videos/${itemId}/stream?static=true`;
   return {
     Id: itemId + '-src-0', Name: name || '在线播放', ItemId: itemId,
     Protocol: 'Http', Type: 'Default', Container: 'm3u8', IsRemote: true,
@@ -270,7 +273,7 @@ function mediaSourceStub(itemId, ctx, name) {
 function mediaSourceFor(epId, stream, probe, ctx) {
   const name = stream.name || '线路';
   const headers = { ...(stream.customHeaders || {}), ...(stream.headers || {}) };
-  const streamUrl = `${ctx.serverUrl}/emby/Videos/${epId}/stream`;
+  const streamUrl = `${ctx.serverUrl}/Videos/${epId}/stream`;
   const streams = [
     {
       Index: 0, Type: 'Video', IsDefault: true, IsExternal: false,

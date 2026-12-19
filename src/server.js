@@ -50,7 +50,7 @@ const PROBE_TTL = 30 * 60 * 1000;
 function allGroups() { return cfg.groups || []; }
 function defaultGroup() { return allGroups().find((g) => (g.slug || '') === '') || allGroups()[0]; }
 function groupBySlug(slug) { return allGroups().find((g) => (g.slug || '') === (slug || '')); }
-function groupPath(group) { return group && group.slug ? '/' + group.slug : ''; }
+function groupPath(group) { return group && group.slug ? '/' + group.slug : '/emby'; }
 function udbFor(group) {
   const pfx = group && group.slug ? group.slug + '\u0001' : '';
   return {
@@ -75,7 +75,40 @@ function runtimeFor(group) {
     } catch (e) { console.error('[source]', key || '(default)', s.file, e.message); }
   }
   runtimes.set(key, rt);
+  reconcileLibraries(g, rt);
   return rt;
+}
+// 修復舊版無 id 模組留下的孤兒庫：換成每個列表模組一個庫（保留原庫設定給第一個）
+function reconcileLibraries(g, rt) {
+  let changed = false;
+  for (const w of rt.widgets.values()) {
+    const orphans = (g.libraries || []).filter(
+      (l) => l.widgetId === w.id && (!l.moduleId || l.moduleId === 'undefined')
+    );
+    if (!orphans.length) continue;
+    g.libraries = (g.libraries || []).filter((l) => !orphans.includes(l));
+    const first = orphans[0];
+    for (const m of w.meta.modules || []) {
+      if (m.type === 'stream' || m.type === 'danmu' || m.type === 'subtitle') continue;
+      const key = w.id + '/' + m.id;
+      if ((g.libraries || []).some((l) => l.key === key)) continue;
+      const params = { ...(first.params || {}) };
+      // 有分類的庫自動修復時預設選「全部」
+      for (const p of m.params || []) {
+        if (p.type === 'enumeration' && (p.enumOptions || p.options || []).length) params[p.name] = '__all__';
+      }
+      g.libraries.push({
+        key, widgetId: w.id, moduleId: m.id, group: g.slug || '',
+        name: `${w.meta.title} · ${m.title}`,
+        collection: first.collection || 'mixed',
+        enabled: first.enabled !== false,
+        params,
+        order: g.libraries.length,
+      });
+    }
+    changed = true;
+  }
+  if (changed) store.save();
 }
 function reloadRuntime(group) {
   const key = (group && group.slug) || '';
@@ -83,6 +116,16 @@ function reloadRuntime(group) {
   return runtimeFor(group);
 }
 function dropRuntime(slug) { runtimes.delete((slug || '')); }
+function migrateGroupSlug(oldSlug, newSlug) {
+  dropRuntime(oldSlug);
+  const oldPfx = oldSlug + '\u0001';
+  const newPfx = newSlug + '\u0001';
+  let moved = false;
+  for (const [k, v] of [...userDB]) {
+    if (k.startsWith(oldPfx)) { userDB.delete(k); userDB.set(newPfx + k.slice(oldPfx.length), v); moved = true; }
+  }
+  if (moved) persistUserData();
+}
 
 // ---------- 工具 ----------
 function send(res, status, body, type) {
@@ -177,7 +220,72 @@ function moduleParams(group, lib) {
     if (p.default !== undefined) out[p.name] = p.default;
     else if (p.value !== undefined && p.value !== '') out[p.name] = p.value;
   }
-  return { ...out, ...(lib.params || {}) };
+  const merged = { ...out, ...(lib.params || {}) };
+  // 「全部」是面板層的虛擬值，不能傳給模組；一般列表退回第一個選項
+  for (const p of (meta && meta.params) || []) {
+    if (merged[p.name] === '__all__') {
+      const opts = p.enumOptions || p.options || [];
+      if (opts[0]) merged[p.name] = opts[0].value;
+      else delete merged[p.name];
+    }
+  }
+  return merged;
+}
+
+// 庫選了「全部」時，回傳該枚舉參數的定義（播放器裡每個選項是一個分類資料夾）
+function libAllParam(group, lib) {
+  const meta = moduleMetaOf(group, lib.widgetId, lib.moduleId);
+  for (const p of (meta && meta.params) || []) {
+    if (p.type === 'enumeration' && (lib.params || {})[p.name] === '__all__') {
+      const options = (p.enumOptions || p.options || []).filter((o) => o && o.value !== undefined);
+      if (options.length) return { param: p, options };
+    }
+  }
+  return null;
+}
+function categoryFolderRecord(group, lib, paramName, option) {
+  const record = {
+    group: (group && group.slug) || '',
+    moduleKey: lib.key,
+    widgetId: lib.widgetId,
+    moduleId: lib.moduleId,
+    kind: 'catfolder',
+    catParam: paramName,
+    catValue: option.value,
+    meta: { title: option.title || String(option.value) },
+    link: 'catfolder:' + lib.key + ':' + paramName + ':' + option.value,
+  };
+  record.id = store.putItem(record);
+  return record;
+}
+function categoryFolderItem(rec, ctx, udb) {
+  const lib = libraryByKey(rec.moduleKey);
+  return {
+    Name: (rec.meta && rec.meta.title) || '',
+    ServerId: ctx.serverId,
+    Id: rec.id,
+    // 媒體庫類型讓播放器用橫向區塊呈現（做法 A）
+    Type: 'CollectionFolder',
+    CollectionType: (lib && lib.collection) || 'mixed',
+    IsFolder: true,
+    ParentId: store.viewId(rec.moduleKey),
+    ImageTags: { Primary: 'cat-' + rec.id },
+    BackdropImageTags: [],
+    UserData: E.userData(rec.id, ctx.uid, udb),
+  };
+}
+// 庫／分類封面：用列表第一部有海報的條目
+async function firstPoster(group, lib, overrideParams) {
+  try {
+    const items = await loadList(group, lib, 1, overrideParams || null);
+    for (const it of items) {
+      if (it && (it.posterPath || it.backdropPath)) {
+        const rec = recordFor(group, lib, it);
+        return { url: (rec.meta && (rec.meta.posterUrl || rec.meta.backdropUrl)), headers: rec.imageHeaders || {} };
+      }
+    }
+  } catch {}
+  return null;
 }
 
 async function callModule(group, lib, functionName, params) {
@@ -187,13 +295,14 @@ async function callModule(group, lib, functionName, params) {
   return rt.invoke(lib.widgetId, functionName, params, { timeout: 60000 });
 }
 
-async function loadList(group, lib, page = 1) {
-  const key = ((group && group.slug) || '') + '|' + lib.key + '|' + page;
+async function loadList(group, lib, page = 1, overrideParams = null) {
+  const key = ((group && group.slug) || '') + '|' + lib.key + '|' + page +
+    (overrideParams ? '|' + JSON.stringify(overrideParams) : '');
   const hit = listCache.get(key);
   if (hit && Date.now() - hit.at < LIST_TTL) return hit.items;
   const meta = moduleMetaOf(group, lib.widgetId, lib.moduleId);
   const fn = (meta && meta.functionName) || 'loadList';
-  const params = { ...moduleParams(group, lib), page };
+  const params = { ...moduleParams(group, lib), ...(overrideParams || {}), page };
   const { result } = await callModule(group, lib, fn, params);
   const items = Array.isArray(result) ? result : [];
   listCache.set(key, { at: Date.now(), items });
@@ -232,6 +341,14 @@ async function loadResource(group, lib, epLink, episode) {
 }
 
 // ---------- 列表记录 -> Emby 条目 ----------
+function sanitizeHeaders(h) {
+  if (!h || typeof h !== 'object' || Array.isArray(h)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(h)) {
+    if (typeof v === 'string' && v && !/^(host|content-length|connection)$/i.test(k)) out[k] = v;
+  }
+  return out;
+}
 function recordFor(group, lib, item) {
   const base = lib.baseUrl || '';
   const poster = E.itemPoster(item, base);
@@ -255,6 +372,8 @@ function recordFor(group, lib, item) {
     },
     baseUrl: base,
     kind: 'item',
+    // 模組附的 headers（如圖片防盜鏈需要的 Referer）要保留給抓圖用
+    imageHeaders: sanitizeHeaders(item.headers || item.customHeaders),
   };
   record.id = store.putItem(record);
   return record;
@@ -327,20 +446,25 @@ const server = http.createServer(async (req, res) => {
     if (rawPath === '/' || rawPath === '/panel' || rawPath.startsWith('/panel/') || rawPath.startsWith('/api/panel')) {
       return await panel.handle(req, res, rawPath, full, {
         cfg, store, send, readBody, baseUrl, VERSION, updater,
-        allGroups, defaultGroup, groupBySlug, groupPath, runtimeFor, reloadRuntime, dropRuntime,
+        allGroups, defaultGroup, groupBySlug, groupPath, runtimeFor, reloadRuntime, dropRuntime, migrateGroupSlug,
       });
     }
 
-    // 解析分组前缀：/maka/... 或 /maka/emby/...
+    // 解析分組路徑：預設分組 /emby/...，其他分組 /{slug}/...（舊 /{slug}/emby/... 相容）
     let group = defaultGroup();
     let p = rawPath;
     const firstSeg = rawPath.split('/')[1] || '';
-    if (firstSeg) {
+    if (firstSeg.toLowerCase() === 'emby') {
+      p = rawPath.slice(5) || '/';
+    } else if (firstSeg) {
       const g = allGroups().find((x) => x.slug && x.slug === firstSeg);
-      if (g) { group = g; p = rawPath.slice(firstSeg.length + 1) || '/'; }
+      if (g) {
+        group = g;
+        p = rawPath.slice(firstSeg.length + 1) || '/';
+        if (p.toLowerCase().startsWith('/emby/')) p = p.slice(5);
+        else if (p.toLowerCase() === '/emby') p = '/';
+      }
     }
-    if (p.toLowerCase().startsWith('/emby/')) p = p.slice(5);
-    else if (p.toLowerCase() === '/emby') p = '/';
 
     const publicInfo = () => ({
       LocalAddress: '', ServerName: group.serverName, Version: '4.8.11.0', ProductName: 'Emby Server',
@@ -518,13 +642,29 @@ const server = http.createServer(async (req, res) => {
     // 图片
     if ((m = /^\/Items\/([^/]+)\/Images(?:\/([^/]+))?(?:\/\d+)?$/.exec(p))) {
       const rec = store.getItem(m[1]);
-      if (!rec || !recordInGroup(rec, group)) return send(res, 404, null);
       const kind = m[2] || 'Primary';
-      let url = kind === 'Backdrop' ? (rec.meta && rec.meta.backdropUrl) : (rec.meta && rec.meta.posterUrl);
-      if (!url) url = kind === 'Backdrop' ? (rec.meta && rec.meta.posterUrl) : (rec.meta && rec.meta.backdropUrl);
+      let url = null;
+      let imgHeaders = {};
+      if (rec && recordInGroup(rec, group) && rec.kind === 'catfolder') {
+        const lib = libraryByKey(rec.moduleKey);
+        const fp = lib && groupOfLib(lib) === group
+          ? await firstPoster(group, lib, { [rec.catParam]: rec.catValue }) : null;
+        if (fp) { url = fp.url; imgHeaders = fp.headers; }
+      } else if (rec && recordInGroup(rec, group)) {
+        url = kind === 'Backdrop' ? (rec.meta && rec.meta.backdropUrl) : (rec.meta && rec.meta.posterUrl);
+        if (!url) url = kind === 'Backdrop' ? (rec.meta && rec.meta.posterUrl) : (rec.meta && rec.meta.backdropUrl);
+        imgHeaders = rec.imageHeaders || {};
+      } else {
+        // 媒體庫封面
+        const lib = libraryFromViewId(m[1]);
+        if (lib && groupOfLib(lib) === group) {
+          const fp = await firstPoster(group, lib, null);
+          if (fp) { url = fp.url; imgHeaders = fp.headers; }
+        }
+      }
       if (!url) return send(res, 404, null);
       try {
-        const img = await E.fetchImage(url, rec.imageHeaders || {});
+        const img = await E.fetchImage(url, imgHeaders);
         res.writeHead(200, {
           'Content-Type': img.contentType, 'Content-Length': img.buf.length,
           'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff',
@@ -722,10 +862,34 @@ async function handleItems(url, ctx, uid) {
     if (eps.length) return queryResult([E.seasonItem(seasonRec, detail, ctx, udb)], 1, start);
   }
 
+  // 分類資料夾（全部模式）-> 該分類條目
+  if (seasonRec && seasonRec.kind === 'catfolder') {
+    const lib = libraryByKey(seasonRec.moduleKey);
+    if (!lib || groupOfLib(lib) !== group) return queryResult([], 0, start);
+    let items = [];
+    try {
+      items = await loadList(group, lib, Math.floor(start / limit) + 1, { [seasonRec.catParam]: seasonRec.catValue });
+    } catch (e) {
+      console.error('[list]', lib.key, e.message);
+    }
+    const out = items.map((it) => embyItemFromRecord(recordFor(group, lib, it), it, ctx, false));
+    return queryResult(out.slice(start, start + limit), out.length, start);
+  }
+
   // 库 -> 条目
   const lib = parentId ? libraryFromViewId(parentId) : null;
   const libs = parentId ? (lib && groupOfLib(lib) === group ? [lib] : []) : enabledLibraries(group);
   if (!libs.length) return queryResult([], 0, start);
+
+  // 全部模式：庫裡先顯示每個分類一個資料夾區塊
+  if (parentId && lib && !search) {
+    const all = libAllParam(group, lib);
+    if (all) {
+      const folders = all.options.map((o) =>
+        categoryFolderItem(categoryFolderRecord(group, lib, all.param.name, o), ctx, udb));
+      return queryResult(folders.slice(start, start + limit), folders.length, start);
+    }
+  }
 
   const out = [];
   for (const l of libs) {
@@ -869,6 +1033,9 @@ async function childrenFor(id, ctx, uid, start, limit, types) {
   if (lib && groupOfLib(lib) === group) return handleItems(new URL('http://x/Items?ParentId=' + encodeURIComponent(id) + '&StartIndex=' + start + '&Limit=' + limit), ctx, uid);
   const rec = store.getItem(id);
   if (!rec || !recordInGroup(rec, group)) return queryResult([], 0, 0);
+  if (rec.kind === 'catfolder') {
+    return handleItems(new URL('http://x/Items?ParentId=' + encodeURIComponent(id) + '&StartIndex=' + start + '&Limit=' + limit), ctx, uid);
+  }
   const libDef = libraryByKey(rec.moduleKey);
   const detail = rec.detail || (libDef && groupOfLib(libDef) === group ? await loadDetail(group, libDef, rec.link) : {});
   if (rec.kind === 'season') {
@@ -902,6 +1069,7 @@ async function itemById(id, ctx, uid) {
 
   const rec = store.getItem(id);
   if (!rec || !recordInGroup(rec, group)) throw Object.assign(new Error('item not found: ' + id), { status: 404 });
+  if (rec.kind === 'catfolder') return categoryFolderItem(rec, ctx, udb);
   const libDef = libraryByKey(rec.moduleKey);
   const groupLib = libDef && groupOfLib(libDef) === group ? libDef : null;
   const detail = rec.detail || (groupLib ? await loadDetail(group, groupLib, rec.link) : {});
@@ -937,7 +1105,7 @@ async function itemById(id, ctx, uid) {
     item.RecursiveItemCount = eps.length;
     item.Status = 'Continuing';
     const epId = store.putItem({ ...rec, kind: 'ep', index: 0 });
-    item.Path = `${ctx.serverUrl}/emby/Videos/${epId}/stream?static=true`;
+    item.Path = `${ctx.serverUrl}/Videos/${epId}/stream?static=true`;
     item.Container = 'm3u8';
   }
   if (movie) {
