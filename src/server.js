@@ -25,6 +25,23 @@ const listCache = new Map();   // key -> { at, items }
 const detailCache = new Map(); // link -> { at, item }
 const probeCache = new Map();  // url -> { at, data }
 const userDB = new Map();      // uid|id -> userdata
+const USERDATA_FILE = path.join(store.DATA, 'userdata.json');
+let udSaveTimer = null;
+function loadUserData() {
+  try {
+    const obj = JSON.parse(fs.readFileSync(USERDATA_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(obj || {})) if (v && typeof v === 'object') userDB.set(k, v);
+  } catch {}
+}
+function persistUserData() {
+  clearTimeout(udSaveTimer);
+  udSaveTimer = setTimeout(() => {
+    const obj = {};
+    for (const [k, v] of userDB) obj[k] = v;
+    try { fs.writeFileSync(USERDATA_FILE, JSON.stringify(obj), { mode: 0o600 }); } catch {}
+  }, 200);
+}
+loadUserData();
 const LIST_TTL = 5 * 60 * 1000;
 const DETAIL_TTL = 5 * 60 * 1000;
 const PROBE_TTL = 30 * 60 * 1000;
@@ -355,6 +372,22 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await handleItems(full, ctx, uid));
     }
 
+    // 收藏列表（GET）
+    if (/^\/Users\/[^/]+\/FavoriteItems$/.test(p)) {
+      const start = Math.max(0, Number(full.searchParams.get('StartIndex') || 0));
+      const limit = Math.min(200, Math.max(1, Number(full.searchParams.get('Limit') || 50)));
+      return send(res, 200, await favoritesFor(ctx, uid, start, limit));
+    }
+
+    // 子项（Series -> Seasons / Season -> Episodes），兼容 /Items/{id}/Children
+    let cm;
+    if ((cm = /^\/Users\/[^/]+\/Items\/([^/]+)\/Children$/.exec(p)) || (cm = /^\/Items\/([^/]+)\/Children$/.exec(p))) {
+      const start = Math.max(0, Number(full.searchParams.get('StartIndex') || 0));
+      const limit = Math.min(200, Math.max(1, Number(full.searchParams.get('Limit') || 50)));
+      const ctypes = (full.searchParams.get('IncludeItemTypes') || '').split(',').filter(Boolean);
+      return send(res, 200, await childrenFor(cm[1], ctx, uid, start, limit, ctypes));
+    }
+
     // 单项
     let m;
     if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)$/.exec(p)) || (m = /^\/Items\/([^/]+)$/.exec(p))) {
@@ -374,7 +407,7 @@ const server = http.createServer(async (req, res) => {
       if (!rec) return send(res, 200, queryResult([], 0, 0));
       const lib = libraryByKey(rec.moduleKey);
       const detail = lib ? await loadDetail(lib, rec.link) : {};
-      const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, false));
+      const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
       const start = Number(full.searchParams.get('StartIndex') || 0);
       const limit = Number(full.searchParams.get('Limit') || eps.length);
       return send(res, 200, queryResult(eps.slice(start, start + limit), eps.length, start));
@@ -461,6 +494,7 @@ const server = http.createServer(async (req, res) => {
         if (body.PositionTicks != null) d.PlaybackPositionTicks = body.PositionTicks;
         if (p.endsWith('/Stopped')) { d.Played = true; d.LastPlayedDate = new Date().toISOString(); d.PlayCount = (d.PlayCount || 0) + 1; }
         userDB.set(uid + '|' + id, d);
+        persistUserData();
       }
       return send(res, 204, null);
     }
@@ -471,15 +505,17 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const d = { ...(userDB.get(uid + '|' + m[1]) || {}), ...body };
       userDB.set(uid + '|' + m[1], d);
+      persistUserData();
       return send(res, 200, E.userData(m[1], uid, userDB));
     }
     if ((m = /^\/Users\/[^/]+\/(FavoriteItems|PlayedItems)\/([^/]+)$/.exec(p))) {
       const id = m[2];
       const d = { ...(userDB.get(uid + '|' + id) || {}) };
-      if (m[1] === 'FavoriteItems') d.IsFavorite = method !== 'DELETE';
+      if (m[1] === 'FavoriteItems') { d.IsFavorite = method !== 'DELETE'; if (d.IsFavorite) d.FavoriteAt = Date.now(); }
       else if (method === 'DELETE') { d.Played = false; d.PlaybackPositionTicks = 0; }
       else { d.Played = true; d.PlayCount = (d.PlayCount || 0) + 1; d.LastPlayedDate = new Date().toISOString(); }
       userDB.set(uid + '|' + id, d);
+      persistUserData();
       return send(res, 200, E.userData(id, uid, userDB));
     }
 
@@ -496,6 +532,13 @@ const server = http.createServer(async (req, res) => {
         Name: t, ServerId: cfg.serverId, Id: 'genre-' + E.hashTag(t).slice(0, 10),
         Type: 'Genre', IsFolder: true, ImageTags: {}, BackdropImageTags: [],
       })), tags.size, 0));
+    }
+
+    // 客户端详情页常见的附属资源接口：明确返回空列表，避免 404 导致详情页报错
+    if (method === 'GET' && (p === '/Studios' || p === '/Persons' || /^\/Users\/[^/]+\/(Studios|Persons)$/.test(p) ||
+        /\/(Similar|SpecialFeatures|Trailers|LocalTrailers|Intros|ThemeMedia|ThemeSongs|ThemeVideos|Ancestors)$/.test(p))) {
+      if (/\/Ancestors$/.test(p)) return send(res, 200, []);
+      return send(res, 200, queryResult([], 0, 0));
     }
 
     if (!p.startsWith('/api/panel')) console.log('[emby] unhandled', method, p);
@@ -515,6 +558,13 @@ async function handleItems(url, ctx, uid) {
   const types = (sp.get('IncludeItemTypes') || '').split(',').filter(Boolean);
   const search = sp.get('SearchTerm') || '';
   const ids = (sp.get('Ids') || '').split(',').filter(Boolean);
+  const fields = (sp.get('Fields') || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const filters = new Set((sp.get('Filters') || '').split(',').map((x) => x.trim()).filter(Boolean));
+  for (const k of ['IsFavorite', 'IsPlayed', 'IsUnplayed', 'IsResumable']) {
+    if (String(sp.get(k) || '').toLowerCase() === 'true') filters.add(k);
+  }
+
+  if (filters.has('IsFavorite')) return favoritesFor(ctx, uid, start, limit);
 
   if (ids.length) {
     const items = [];
@@ -527,7 +577,7 @@ async function handleItems(url, ctx, uid) {
   if (seasonRec && seasonRec.kind === 'season') {
     const lib = libraryByKey(seasonRec.moduleKey);
     const detail = lib ? await loadDetail(lib, seasonRec.link) : {};
-    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, false));
+    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, true));
     return queryResult(eps.slice(start, start + limit), eps.length, start);
   }
   // 剧集（Series）父级 -> 季
@@ -536,7 +586,7 @@ async function handleItems(url, ctx, uid) {
     const detail = lib ? await loadDetail(lib, seasonRec.link) : {};
     const eps = E.flattenEpisodeList(detail);
     if (types.includes('Episode')) {
-      const list = eps.map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, false));
+      const list = eps.map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, true));
       return queryResult(list.slice(start, start + limit), list.length, start);
     }
     if (eps.length) return queryResult([E.seasonItem(seasonRec, detail, ctx, userDB)], 1, start);
@@ -561,7 +611,54 @@ async function handleItems(url, ctx, uid) {
       out.push(embyItemFromRecord(rec, it, ctx, false));
     }
   }
-  return queryResult(out.slice(start, start + limit), out.length, start);
+  let filtered = out;
+  if (filters.has('IsPlayed')) filtered = filtered.filter((i) => i.UserData && i.UserData.Played);
+  if (filters.has('IsUnplayed')) filtered = filtered.filter((i) => !(i.UserData && i.UserData.Played));
+  if (filters.has('IsResumable')) filtered = filtered.filter((i) => i.UserData && i.UserData.PlaybackPositionTicks > 0);
+  if (filters.has('IsFavorite')) filtered = filtered.filter((i) => i.UserData && i.UserData.IsFavorite);
+  return queryResult(filtered.slice(start, start + limit), filtered.length, start);
+}
+
+// 收藏列表：只返回当前用户 UserData.IsFavorite=true 的条目（初始为空）
+async function favoritesFor(ctx, uid, start, limit) {
+  const ids = [];
+  for (const f of store.listFiles()) {
+    if (!f.endsWith('.json')) continue;
+    const id = f.slice(0, -5);
+    if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
+    const d = userDB.get(uid + '|' + id);
+    if (d && d.IsFavorite) ids.push({ id, at: d.FavoriteAt || d.LastPlayedDate || 0 });
+  }
+  ids.sort((a, b) => Number(b.at) - Number(a.at));
+  const items = [];
+  for (const { id } of ids.slice(0, 200)) {
+    try { const it = await itemById(id, ctx, uid); if (it) items.push(it); } catch {}
+  }
+  return queryResult(items.slice(start, start + limit), items.length, start);
+}
+
+async function childrenFor(id, ctx, uid, start, limit, types) {
+  const lib = libraryFromViewId(id);
+  if (lib) return handleItems(new URL('http://x/Items?ParentId=' + encodeURIComponent(id) + '&StartIndex=' + start + '&Limit=' + limit), ctx, uid);
+  const rec = store.getItem(id);
+  if (!rec) return queryResult([], 0, 0);
+  const libDef = libraryByKey(rec.moduleKey);
+  const detail = rec.detail || (libDef ? await loadDetail(libDef, rec.link) : {});
+  if (rec.kind === 'season') {
+    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
+    return queryResult(eps.slice(start, start + limit), eps.length, start);
+  }
+  if (rec.kind === 'item') {
+    const eps = E.flattenEpisodeList(detail);
+    if (eps.length) {
+      if (types && types.includes('Episode')) {
+        const list = eps.map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
+        return queryResult(list.slice(start, start + limit), list.length, start);
+      }
+      return queryResult([E.seasonItem(rec, detail, ctx, userDB)], 1, 0);
+    }
+  }
+  return queryResult([], 0, 0);
 }
 
 async function itemById(id, ctx, uid) {
@@ -613,8 +710,10 @@ async function itemById(id, ctx, uid) {
     item.Container = 'm3u8';
   }
   if (movie) {
-    item.Path = `${ctx.serverUrl}/emby/Videos/${rec.id}/stream?static=true`;
+    const stub = E.mediaSourceStub(rec.id, ctx, item.Name);
+    item.Path = stub.Path;
     item.Container = 'm3u8';
+    item.MediaSources = [stub];
   }
   return item;
 }

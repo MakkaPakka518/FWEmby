@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FWEmby/main/install.s
 
 - 非交互：`FWEMBY_PORT=6789 FWEMBY_PANEL_PASSWORD=xxx bash install.sh`
 - 只看计划：`bash install.sh --dry-run`
-- 指定版本：`FWEMBY_VERSION=1.0.8 bash install.sh`
+- 指定版本：`FWEMBY_VERSION=1.0.9 bash install.sh`
 
 装完打开 `http://IP:端口/panel`：
 

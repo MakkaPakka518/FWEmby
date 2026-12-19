@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.9
+- 修复客户端「我的收藏」默认显示整库内容的问题：`/Users/{uid}/Items?Filters=IsFavorite` 现在只返回当前用户真正收藏的条目，收藏数据持久化到 `data/userdata.json`
+- 修复客户端详情页显示“未加载到相关资源 / 缺少资源”的问题：电影、剧集、分集列表统一补全 `MediaSources` 与 `Path`，播放时再解析真实线路
+- 补齐 `/Items/{id}/Children`、`/Users/{uid}/FavoriteItems`、`/Items/{id}/Similar`、`/Studios` 等客户端常用接口，兼容更多 Emby 播放器
+
 ## 1.0.8
 - 修复手机端面板横向溢出、卡片被撑宽裁切的问题：移除表格全局 `min-width:620px`，限制页面宽度与输入控件最大宽度
 - 库映射改为响应式卡片布局（库名、模块、类型、参数、启用、预览在手机上自动纵向排列），窄屏不再出现横向滚动和按钮挤压

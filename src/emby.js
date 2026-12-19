@@ -170,11 +170,14 @@ function listItem(record, item, ctx, udb, moduleMeta, detailKnown) {
   const id = record.id;
   const fields = baseFields(item, base, ctx);
   if (movie) {
+    const stub = mediaSourceStub(id, ctx, fields.Name);
     return {
       ...fields,
       Id: id, Type: 'Movie', IsFolder: false,
       ParentId: store.viewId(record.moduleKey),
       Container: 'm3u8',
+      Path: stub.Path,
+      MediaSources: [stub],
       UserData: userData(id, ctx.uid, udb),
     };
   }
@@ -223,7 +226,9 @@ function episodeItem(record, item, ep, index, ctx, udb, withStreams) {
     _epLink: ep.link || ep.id,
   };
   if (withStreams) {
-    out.Path = `${ctx.serverUrl}/emby/Videos/${epId}/stream?static=true`;
+    const stub = mediaSourceStub(epId, ctx, out.Name);
+    out.Path = stub.Path;
+    out.MediaSources = [stub];
   }
   return out;
 }
@@ -234,6 +239,25 @@ function flattenEpisodeList(item) {
 }
 
 // ---------- MediaSources ----------
+// 列表/详情用的轻量 MediaSource：只指向 FWEmby 自己的代理流地址，真正解析线路延迟到 PlaybackInfo/播放时
+function mediaSourceStub(itemId, ctx, name) {
+  const streamUrl = `${ctx.serverUrl}/emby/Videos/${itemId}/stream?static=true`;
+  return {
+    Id: itemId + '-src-0', Name: name || '在线播放', ItemId: itemId,
+    Protocol: 'Http', Type: 'Default', Container: 'm3u8', IsRemote: true,
+    Path: streamUrl, DirectStreamUrl: streamUrl, AddApiKeyToDirectStreamUrl: false,
+    SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,
+    IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false, RequiresLooping: false,
+    SupportsProbing: true, VideoType: 'VideoFile',
+    MediaStreams: [
+      { Index: 0, Type: 'Video', IsDefault: true, Codec: 'h264', DisplayTitle: '视频' },
+      { Index: 1, Type: 'Audio', IsDefault: true, Codec: 'aac', DisplayTitle: '音频' },
+    ],
+    DefaultAudioStreamIndex: 1,
+    Formats: [],
+  };
+}
+
 function mediaSourceFor(epId, stream, probe, ctx) {
   const name = stream.name || '线路';
   const headers = { ...(stream.customHeaders || {}), ...(stream.headers || {}) };
@@ -277,6 +301,6 @@ function mediaSourceFor(epId, stream, probe, ctx) {
 module.exports = {
   TICKS, q, ticksFromMinutes, hashTag, cleanText, normaliseImage, itemPoster, itemBackdrop,
   isMovieItem, fetchImage, baseFields, viewItem, libraryFolderItem, listItem, seasonItem,
-  episodeItem, flattenEpisodeList, mediaSourceFor, embyImageUrl, userData, yearOf, genresOf,
+  episodeItem, flattenEpisodeList, mediaSourceFor, mediaSourceStub, embyImageUrl, userData, yearOf, genresOf,
   isPrivateHost,
 };
