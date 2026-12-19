@@ -54,7 +54,8 @@ curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FWEmby/main/install.s
   替换 `src/` `lib/` 与程序文件（保留 `data/` `widgets/`）→ 重启（systemd 或 nohup）→
   轮询 `/System/Info/Public` 直到 `FWEmbyVersion` 等于目标版本 →
   失败自动回滚并重新拉起旧版。
-- 进度持久化在 `data/update-state.json`，关页面/锁屏不影响；重开面板自动恢复进度条与日志。
+- 进度持久化在 `data/update-state.json`，关页面/锁屏不影响；面板显示旋转加载动画、流动进度条、当前阶段与日志，服务重启断线时自动重连，更新完成自动刷新页面。
+- systemd 安装下更新助手只通知主进程退出，由 unit 的 `Restart=always` 自动拉起新版（`KillMode=process` 保留助手继续做健康检查和失败回滚）。
 - 保留最近 3 份备份。
 
 ## Docker

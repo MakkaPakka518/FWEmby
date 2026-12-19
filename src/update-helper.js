@@ -151,23 +151,41 @@ function hasSystemdUnit() {
 
 function inDocker() { return fs.existsSync('/.dockerenv'); }
 
+function isServerPid(pid) {
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('server.js'); } catch { return false; }
+}
+
+async function findServerPid() {
+  const own = serverPid();
+  if (own && alive(own) && own !== process.pid && isServerPid(own)) return own;
+  const needle = path.join(installDir, 'src/server.js');
+  try {
+    for (const pid of fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x))) {
+      let cmd = '';
+      try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { continue; }
+      if (cmd.includes(needle) || (cmd.includes('src/server.js') && cmd.includes(installDir))) return Number(pid);
+    }
+  } catch {}
+  return 0;
+}
+
 async function restart() {
+  // systemd 托管时不要直接 `systemctl restart`（服务以普通用户运行，没权限），
+  // 只给主进程发 SIGTERM，由 unit 的 Restart=always 自动拉起；KillMode=process 会保留本助手进程。
   if (hasSystemdUnit()) {
-    step('重启', 72, 'systemctl restart fwemby');
-    spawnSync('systemctl', ['restart', 'fwemby'], { stdio: 'ignore' });
-    return;
+    const pid = await findServerPid();
+    step('重启', 72, pid ? `通知 systemd 重启服务 (pid ${pid})` : '通知 systemd 重启服务');
+    if (pid && alive(pid) && pid !== process.pid) {
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+      for (let i = 0; i < 60 && alive(pid); i++) await sleep(250);
+      if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} await sleep(400); }
+      return;
+    }
+    // 找不到主进程时退回 systemctl（若权限允许），再不行手动拉起
+    const r = spawnSync('systemctl', ['restart', 'fwemby'], { stdio: 'ignore' });
+    if (r.status === 0) return;
   }
-  oldPid = serverPid();
-  if (!oldPid || !alive(oldPid)) {
-    // 从进程表里找出正在跑的 server.js
-    try {
-      for (const pid of fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x))) {
-        let cmd = '';
-        try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { continue; }
-        if (cmd.includes('src/server.js') && cmd.includes(String(port))) { oldPid = Number(pid); break; }
-      }
-    } catch {}
-  }
+  const oldPid = await findServerPid();
   if (oldPid && alive(oldPid) && oldPid !== process.pid) {
     step('重启', 70, `停止旧进程 ${oldPid}`);
     try { process.kill(oldPid, 'SIGTERM'); } catch {}

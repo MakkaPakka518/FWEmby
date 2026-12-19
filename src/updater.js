@@ -39,18 +39,34 @@ function compareVersions(a, b) {
   return 0;
 }
 
+function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
 async function resolveCommit() {
-  const res = await fetch(`https://github.com/${REPO}.git/info/refs?service=git-upload-pack`, {
-    headers: { 'user-agent': 'fwemby-updater' },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!res.ok) throw new Error(`读取分支失败 HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const text = buf.toString('latin1');
-  const needle = 'refs/heads/' + BRANCH;
-  const idx = text.indexOf(needle);
-  if (idx < 0) throw new Error('找不到分支 ' + BRANCH);
-  return text.slice(idx + needle.length + 4, idx + needle.length + 44).trim();
+  // GitHub smart HTTP 的 pkt-line 里是 `<40位sha> refs/heads/<branch>\0<caps>`，
+  // 不能按固定偏移从分支名后截取（旧实现会截到 caps 文字，导致 raw URL 404）。
+  try {
+    const res = await fetch(`https://github.com/${REPO}.git/info/refs?service=git-upload-pack`, {
+      headers: { 'user-agent': 'fwemby-updater' },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`读取分支失败 HTTP ${res.status}`);
+    const text = Buffer.from(await res.arrayBuffer()).toString('latin1');
+    const re = new RegExp('([0-9a-f]{40}) refs/heads/' + escapeRegExp(BRANCH) + '(?=\\0|\\n|$)');
+    const m = re.exec(text);
+    if (m) return m[1];
+    throw new Error('找不到分支 ' + BRANCH);
+  } catch (e) {
+    // 兜底：GitHub API 查询分支 head（仍失败时向上抛错）
+    const res = await fetch(`https://api.github.com/repos/${REPO}/commits/${encodeURIComponent(BRANCH)}`, {
+      headers: { 'user-agent': 'fwemby-updater', accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`${e.message}；API 兜底失败 HTTP ${res.status}`);
+    const j = await res.json();
+    const sha = j && (j.sha || (Array.isArray(j) && j[0] && j[0].sha));
+    if (!sha || !/^[0-9a-f]{40}$/.test(sha)) throw new Error('解析分支 commit 失败');
+    return sha;
+  }
 }
 
 async function fetchText(url, timeout = 20000) {

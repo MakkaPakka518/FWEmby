@@ -93,6 +93,7 @@ async function handle(req, res, p, url, ctx) {
   if (p === '/api/panel/groups' && req.method === 'POST') {
     const body = await readBody(req);
     const name = String(body.name || '').trim();
+    if (/^https?:\/\//i.test(name)) return send(res, 400, { error: '「分组名称」请填名称（如 瓜子），模块地址填到下方「添加 Forward 模块」' });
     const slug = String(body.slug || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug)) return send(res, 400, { error: '路径后缀只能用小写字母、数字、-、_（1-32 位）' });
     if (RESERVED_SLUGS.has(slug)) return send(res, 400, { error: '该路径后缀为保留路径' });
@@ -112,7 +113,11 @@ async function handle(req, res, p, url, ctx) {
     const body = await readBody(req);
     const g = groupBySlug(String(body.slug || ''));
     if (!g) return send(res, 404, { error: '分组不存在' });
-    if (body.name !== undefined) { const n = String(body.name).trim(); if (n) g.name = n; }
+    if (body.name !== undefined) {
+      const n = String(body.name).trim();
+      if (/^https?:\/\//i.test(n)) return send(res, 400, { error: '「分组名称」请填名称，不能填模块地址' });
+      if (n) g.name = n;
+    }
     if (body.serverName !== undefined) { const n = String(body.serverName).trim(); if (n) g.serverName = n; }
     store.save();
     return send(res, 200, { ok: true });
@@ -326,6 +331,14 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
 .lib-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
 .lib-enable{display:flex!important;align-items:center;gap:6px;font-size:12px;color:var(--dim);margin:0!important}
 .lib-enable input{width:18px;height:18px;padding:0}
+.spinner{width:16px;height:16px;border:2px solid rgba(88,166,255,.25);border-top-color:var(--blue);border-radius:50%;display:inline-block;animation:spin .8s linear infinite;flex:0 0 auto}
+@keyframes spin{to{transform:rotate(360deg)}}
+.upd-track{height:8px;background:#0d1117;border:1px solid var(--line);border-radius:99px;overflow:hidden}
+.upd-fill{height:100%;width:0;background:var(--blue);transition:width .45s ease}
+.upd-fill.running{background:linear-gradient(90deg,var(--blue),#79c0ff,var(--blue));background-size:200% 100%;animation:updflow 1.3s linear infinite}
+@keyframes updflow{to{background-position:-200% 0}}
+.upd-done{width:16px;height:16px;border-radius:50%;background:var(--acc);display:inline-block;flex:0 0 auto;color:#0d1117;font-size:11px;line-height:16px;text-align:center;font-weight:700}
+.upd-fail{width:16px;height:16px;border-radius:50%;background:var(--red);display:inline-block;flex:0 0 auto;color:#fff;font-size:11px;line-height:16px;text-align:center;font-weight:700}
 @media(max-width:600px){
  .wrap{padding:12px 12px calc(22px + env(safe-area-inset-bottom))}
  .card{padding:14px;margin-bottom:12px}
@@ -366,11 +379,13 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
 <div class="row" style="margin-top:10px"><button class="ghost" onclick="checkUpdate()">检查更新</button>
 <button onclick="startUpdate()" id="updbtn" style="display:none">立即更新</button></div>
 <div id="updbar" style="display:none;margin-top:10px">
- <div style="height:7px;background:#0d1117;border:1px solid var(--line);border-radius:99px;overflow:hidden">
-  <div id="updfill" style="height:100%;width:0;background:var(--blue);transition:width .4s"></div></div>
- <div class="hint" style="margin-top:6px" id="updphase"></div>
- <pre id="updlog" style="display:none"></pre></div>
-<div class="hint" style="margin-top:8px">更新在独立助手进程里执行：下载 → 校验 → 备份 → 替换 → 重启 → 健康检查，失败自动回滚。关页面不影响。</div>
+ <div class="row" style="justify-content:space-between;flex-wrap:nowrap;gap:8px">
+  <div class="row" style="gap:8px;flex-wrap:nowrap;min-width:0"><span id="updspin" class="spinner"></span><b id="updphase">正在更新</b></div>
+  <span id="updpercent" class="mono" style="flex:0 0 auto">0%</span></div>
+ <div class="upd-track" style="margin-top:8px"><div id="updfill" class="upd-fill"></div></div>
+ <div class="hint" id="updsub" style="margin-top:6px"></div>
+ <pre id="updlog" style="display:none"></pre>
+ <div class="hint" style="margin-top:8px">更新在后台独立助手进程里执行：下载 → 校验 → 备份 → 替换 → 重启 → 健康检查，失败自动回滚。点击后可以离开或关闭页面，回来打开面板会自动显示进度。</div></div>
 </div>
 
 <div class="card"><h2>添加 Forward 模块</h2>
@@ -424,6 +439,7 @@ async function boot(){
  $('#groups').innerHTML=(S.groups||[]).map(g=>'<div class="group-item'+(g.slug===G?' active':'')+'"><div class="gmeta"><div class="gtitle"><b>'+esc(g.name)+'</b><span class="tag">'+esc(g.path)+'</span></div>'+
   '<div class="mono">'+esc(g.embyUrl)+'</div></div><div class="row">'+
   '<button class="ghost" onclick="switchGroup(\\''+esc(g.slug)+'\\')">'+(g.slug===G?'当前管理':'切换管理')+'</button>'+
+  '<button class="ghost" onclick="renameGroup(\\''+esc(g.slug)+'\\')">改名</button>'+
   (g.slug?'<button class="danger" onclick="delGroup(\\''+esc(g.slug)+'\\')">删除</button>':'')+'</div></div>').join('');
  $('#conn').innerHTML='<div class="mono">分组：'+esc(cg.name)+'（路径 '+esc(cg.path)+'）</div>'+
   '<div class="mono" style="margin-top:4px">服务器地址（Emby）：'+esc(cg.embyUrl)+'</div>'+
@@ -447,6 +463,7 @@ async function boot(){
  $('#userMsg').textContent='';
 }
 async function switchGroup(slug){G=slug;localStorage.setItem('fw_group',G);await boot()}
+async function renameGroup(slug){const g=(S.groups||[]).find(x=>x.slug===slug);const v=prompt('修改分组名称（例如：瓜子）',g?g.name:'');if(v===null)return;try{await api('/api/panel/groups/update',{body:{slug,name:v}});await boot()}catch(e){alert(e.message)}}
 async function addGroup(){try{const r=await api('/api/panel/groups',{body:{name:$('#gname').value,slug:$('#gslug').value}});$('#gname').value='';$('#gslug').value='';G=r.group.slug;localStorage.setItem('fw_group',G);$('#gmsg').textContent='已创建分组 /'+r.group.slug;await boot()}catch(e){$('#gmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
 async function delGroup(slug){if(!confirm('删除分组 /'+slug+'？该分组的模块/库/账号/观看数据配置将被移除。'))return;try{await api('/api/panel/groups?slug='+encodeURIComponent(slug),{method:'DELETE'});if(G===slug){G='';localStorage.setItem('fw_group','')}await boot()}catch(e){alert(e.message)}}
 async function addSourceUrl(){const u=$('#srcUrl').value.trim();if(!u)return;$('#srcMsg').textContent='下载中…';
@@ -461,36 +478,84 @@ async function preview(key){try{const r=await api('/api/panel/preview',{body:{gr
 async function addUser(){try{const r=await api('/api/panel/users',{body:{group:G,username:$('#nu').value,password:$('#np').value}});$('#userMsg').textContent='已创建 '+r.username;boot()}catch(e){$('#userMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
 async function delUser(id){if(!confirm('删除该账号?'))return;await api('/api/panel/users?group='+encodeURIComponent(G)+'&id='+id,{method:'DELETE'});boot()}
 async function changePw(){try{await api('/api/panel/password',{body:{old:$('#op').value,new:$('#nwp').value}});$('#pwMsg').textContent='已修改'}catch(e){$('#pwMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
-let updTimer=null;
+let updTimer=null, updReloaded=false, updWasRunning=false;
+function setUpdIcon(mode){
+ const sp=$('#updspin'); if(!sp)return;
+ if(mode==='running'){sp.className='spinner';sp.textContent='';}
+ else if(mode==='success'){sp.className='upd-done';sp.textContent='✓';}
+ else if(mode==='fail'){sp.className='upd-fail';sp.textContent='!';}
+}
 function renderUpdate(u){
  if(!u)return;
  $('#curver').textContent=u.current+(u.remote?' → '+u.remote:'');
  if(u.running){
+   updWasRunning=true;
    $('#updbar').style.display='block';$('#updbtn').style.display='none';
-   $('#updfill').style.width=(u.percent||0)+'%';
-   $('#updphase').textContent=(u.phase||'')+' · '+(u.message||'')+' · '+(u.percent||0)+'%';
+   setUpdIcon('running');$('#updfill').classList.add('running');
+   const pct=Number(u.percent||0)||0;
+   $('#updfill').style.width=Math.max(2,pct)+'%';
+   $('#updpercent').textContent=pct+'%';
+   $('#updphase').textContent=(u.phase||'准备')+' 进行中';
+   $('#updsub').textContent=(u.message||'正在更新…')+'　后台执行中，可离开页面';
    if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-12).join('\\n');}
-   if(!updTimer)updTimer=setInterval(pollUpdate,1500);
+   if(!updTimer)updTimer=setInterval(pollUpdate,1200);
  }else{
    if(updTimer){clearInterval(updTimer);updTimer=null;}
    if(u.status==='success'||u.status==='done'){
-     $('#updbar').style.display='block';$('#updfill').style.width='100%';
-     $('#updphase').innerHTML='<span class="ok">已更新到 '+esc(u.message||u.resultVersion||'')+'</span>';
+     $('#updbar').style.display='block';$('#updbtn').style.display='none';
+     setUpdIcon('success');$('#updfill').classList.remove('running');$('#updfill').style.width='100%';
+     $('#updpercent').textContent='100%';$('#updphase').textContent='更新完成';
+     $('#updsub').innerHTML='<span class="ok">'+esc(u.message||('已更新到 '+(u.resultVersion||'')))+'</span>';
      if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-8).join('\\n');}
+     if(!updReloaded&&updWasRunning){updReloaded=true;setTimeout(()=>location.reload(),1800);}
    }else if(u.status==='failed'){
-     $('#updbar').style.display='block';
-     $('#updphase').innerHTML='<span class="err">'+esc(u.message||'更新失败')+'</span>';
+     updWasRunning=false;
+     $('#updbar').style.display='block';$('#updbtn').style.display=u.hasUpdate?'inline-block':'none';
+     setUpdIcon('fail');$('#updfill').classList.remove('running');
+     $('#updphase').textContent='更新失败';
+     $('#updsub').innerHTML='<span class="err">'+esc(u.message||'更新失败')+'</span>';
      if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-10).join('\\n');}
+   }else{
+     $('#updbar').style.display='none';
+     $('#updbtn').style.display=u.hasUpdate?'inline-block':'none';
    }
-   $('#updbtn').style.display=u.hasUpdate?'inline-block':'none';
-   $('#updmsg').textContent=u.hasUpdate?('发现新版本，可更新'):(u.remote?'已是最新':'');
+   if(u.status!=='success'&&u.status!=='done'&&u.status!=='failed') $('#updmsg').textContent=u.hasUpdate?('发现新版本 v'+u.remote+'，可更新'):(u.remote?'已是最新':'');
  }
 }
-async function pollUpdate(){try{const u=await api('/api/panel/update/status');renderUpdate(u);}catch(e){}}
-async function checkUpdate(){$('#updmsg').textContent='检查中…';
- try{const u=await api('/api/panel/update/check',{body:{}});renderUpdate(u);$('#updmsg').textContent=u.hasUpdate?'发现 '+u.remote:'已是最新'}catch(e){$('#updmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
-async function startUpdate(){if(!confirm('立即更新并重启服务？正在播放的会话会断开。'))return;
- try{await api('/api/panel/update/start',{body:{}});$('#updbtn').style.display='none';pollUpdate();}catch(e){alert(e.message)}}
+async function pollUpdate(){
+ try{
+   const u=await api('/api/panel/update/status');renderUpdate(u);
+ }catch(e){
+   $('#updbar').style.display='block';$('#updbtn').style.display='none';
+   setUpdIcon('running');$('#updfill').classList.add('running');
+   $('#updphase').textContent='服务重启中';
+   $('#updsub').textContent='正在等待新版本启动，页面会自动重连…';
+   if(!updTimer)updTimer=setInterval(pollUpdate,1200);
+ }
+}
+let updChecking=false;
+async function checkUpdate(){
+ if(updChecking)return;updChecking=true;
+ const btn=document.querySelector('button[onclick="checkUpdate()"]');
+ const old=btn?btn.textContent:'';
+ if(btn){btn.disabled=true;btn.textContent='检查中…';}
+ $('#updmsg').textContent='检查中…';
+ try{const u=await api('/api/panel/update/check',{body:{}});renderUpdate(u);$('#updmsg').textContent=u.hasUpdate?('发现新版本 v'+u.remote+'，可更新'):'已是最新'}
+ catch(e){$('#updmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}
+ finally{updChecking=false;if(btn){btn.disabled=false;btn.textContent=old||'检查更新';}}
+}
+async function startUpdate(){
+ if(!confirm('立即更新并重启服务？正在播放的会话会断开。'))return;
+ try{
+   await api('/api/panel/update/start',{body:{}});
+   updWasRunning=true;
+   $('#updbtn').style.display='none';$('#updbar').style.display='block';
+   setUpdIcon('running');$('#updfill').classList.add('running');
+   $('#updphase').textContent='正在启动更新';$('#updpercent').textContent='1%';
+   $('#updsub').textContent='更新助手已在后台启动，可以离开此页面。';
+   pollUpdate();
+ }catch(e){alert(e.message)}
+}
 boot();
 setTimeout(()=>{if(S&&S.update)renderUpdate(S.update)},300);
 </script></body></html>`;
