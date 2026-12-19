@@ -415,7 +415,7 @@ const server = http.createServer(async (req, res) => {
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 200, queryResult([], 0, 0));
       const lib = libraryByKey(rec.moduleKey);
-      const detail = lib ? await loadDetail(lib, rec.link) : {};
+      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
       const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
       const start = Number(full.searchParams.get('StartIndex') || 0);
       const limit = Number(full.searchParams.get('Limit') || eps.length);

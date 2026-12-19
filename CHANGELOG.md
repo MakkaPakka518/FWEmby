@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11
+- 修复从「继续观看」进入详情页显示“未加载到相关资源 / 缺少资源”的问题：分集与季条目的 `SeriesId`、`SeasonId`、`ParentId` 统一规范化，不再错误指向分集自身 ID
+- 修复通过季 ID 获取分集时 `SeriesId`/`SeasonId` 错误的问题，详情页与继续观看跳转均能正确回到所属剧集和可选集列表
+
 ## 1.0.10
 - 补齐观看记录与观看进度：实现 `/Users/{uid}/Items/Resume`（继续观看）、`/Users/{uid}/Items?Filters=IsResumable` 与 `Filters=IsPlayed`（已看记录）
 - 播放中上报的 `PositionTicks` 持久化为观看进度，中途停止会保留进度用于继续观看；接近片尾或客户端标记已看后记为已看完并清零进度

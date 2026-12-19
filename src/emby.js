@@ -193,13 +193,15 @@ function listItem(record, item, ctx, udb, moduleMeta, detailKnown) {
 }
 
 function seasonItem(record, item, ctx, udb) {
-  const id = record.id;
+  const seriesId = (record.kind === 'season' || record.kind === 'ep')
+    ? store.putItem({ ...record, kind: 'item', index: undefined })
+    : record.id;
   const seasonId = store.putItem({ ...record, kind: 'season', index: undefined });
   const count = Array.isArray(item.episodeItems) ? item.episodeItems.length : 0;
   const fields = baseFields(item, record.baseUrl, ctx);
   return {
     Name: '第 1 季', ServerId: ctx.serverId, Id: seasonId, Type: 'Season', IsFolder: true,
-    MediaType: 'Video', IndexNumber: 1, ParentId: id, SeriesId: id,
+    MediaType: 'Video', IndexNumber: 1, ParentId: seriesId, SeriesId: seriesId,
     SeriesName: fields.Name, ChildCount: count, RecursiveItemCount: count,
     ImageTags: fields.ImageTags, BackdropImageTags: fields.BackdropImageTags,
     Overview: fields.Overview, UserData: userData(seasonId, ctx.uid, udb),
@@ -207,6 +209,11 @@ function seasonItem(record, item, ctx, udb) {
 }
 
 function episodeItem(record, item, ep, index, ctx, udb, withStreams) {
+  // record 可能是剧集、季或分集记录，统一还原为剧集 ID 与规范季 ID
+  const seriesId = (record.kind === 'season' || record.kind === 'ep')
+    ? store.putItem({ ...record, kind: 'item', index: undefined })
+    : record.id;
+  const seasonId = store.putItem({ ...record, kind: 'season', index: undefined });
   const epId = store.putItem({ ...record, kind: 'ep', index });
   const fields = baseFields({ ...item, title: ep.title || item.title }, record.baseUrl, ctx);
   const epNumber = Number(ep.episode || index + 1) || index + 1;
@@ -214,10 +221,12 @@ function episodeItem(record, item, ep, index, ctx, udb, withStreams) {
     Name: cleanText(ep.title || `第 ${epNumber} 集`),
     ServerId: ctx.serverId, Id: epId, Type: 'Episode', MediaType: 'Video',
     IndexNumber: epNumber, ParentIndexNumber: 1,
-    ParentId: store.putItem({ ...record, kind: 'season' }),
-    SeasonId: store.putItem({ ...record, kind: 'season' }),
+    ParentId: seasonId,
+    SeasonId: seasonId,
     SeasonName: '第 1 季',
-    SeriesId: record.id, SeriesName: cleanText(item.title || ''),
+    SeriesId: seriesId, SeriesName: cleanText(item.title || ''),
+    SeriesPrimaryImageTag: fields.ImageTags && fields.ImageTags.Primary,
+    ParentBackdropItemId: seriesId, ParentBackdropImageTags: fields.BackdropImageTags,
     PremiereDate: ep.releaseDate || undefined,
     Overview: cleanText(ep.description || '') || undefined,
     ImageTags: fields.ImageTags, BackdropImageTags: fields.BackdropImageTags,
