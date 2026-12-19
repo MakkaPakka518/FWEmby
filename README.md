@@ -7,7 +7,11 @@
 
 ## 与 FAKEMBY 的关系
 
-| | FAKEMBY | FWEmby（本项目） |
+另一个相关项目是 [FAKEMBY](https://github.com/MakkaPakka518/FAKEMBY)：面向固定 MacCMS 接口（czzy）的 Emby 伪装服务，使用 SQLite 做全量同步入库、TMDB 聚合与增量对账，适合资源源固定、希望提前落库的场景。
+
+FWEmby 则是同一思路的通用版：不绑定具体资源站，直接运行时解释执行任意 Forward 模块，按需实时查询，无需建表入库。
+
+| | [FAKEMBY](https://github.com/MakkaPakka518/FAKEMBY) | FWEmby（本项目） |
 |---|---|---|
 | 数据源 | 固定 MacCMS 接口（czzy），SQLite 全量同步 | **任意 Forward 模块**，运行时解释执行 |
 | 新增资源站 | 改代码/配置 | 面板里贴一个 `.js` 或 URL |
