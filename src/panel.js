@@ -27,6 +27,7 @@ function setCookie(res, value) {
 
 async function handle(req, res, p, url, ctx) {
   const { cfg, store, runtime, send, readBody, baseUrl, VERSION, updater } = ctx;
+  res.setHeader('Cache-Control', 'no-store');
 
   // 登录
   if (p === '/api/panel/login' && req.method === 'POST') {
@@ -287,11 +288,12 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
 
 <script>
 const $=s=>document.querySelector(s);
-const api=async(path,opt)=>{const r=await fetch(path,opt&&opt.body?{method:opt.method||'POST',headers:{'content-type':'application/json'},body:JSON.stringify(opt.body)}:(opt||{}));
+const api=async(path,opt)=>{const init=opt&&opt.body?{method:opt.method||'POST',headers:{'content-type':'application/json'},body:JSON.stringify(opt.body)}:{...(opt||{})};init.cache='no-store';init.credentials='same-origin';
+ const r=await fetch(path,init);
  const j=await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error||j.ErrorMessage||r.status); return j;};
 let S={};
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-async function login(){try{await api('/api/panel/login',{body:{password:$('#pw').value}});boot();}catch(e){$('#loginmsg').textContent=e.message}}
+async function login(){try{await api('/api/panel/login',{body:{password:$('#pw').value}});await boot();}catch(e){$('#loginmsg').textContent=e.message}}
 async function logout(){await api('/api/panel/logout',{method:'POST'});location.reload()}
 async function boot(){
  try{S=await api('/api/panel/state');}catch(e){$('#login').style.display='block';return}
