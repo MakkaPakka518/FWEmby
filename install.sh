@@ -5,7 +5,7 @@
 # 交互：询问部署端口（默认 6789）与网站管理密码（不是 Emby 账号密码）。
 # 非交互：FWEMBY_PORT=6789 FWEMBY_PANEL_PASSWORD=xxx bash install.sh
 # 只看计划：bash install.sh --dry-run
-# 指定版本：FWEMBY_VERSION=1.0.7 bash install.sh
+# 指定版本：FWEMBY_VERSION=1.0.8 bash install.sh
 set -euo pipefail
 
 REPO="MakkaPakka518/FWEmby"
@@ -59,7 +59,7 @@ if [ -z "$RELEASE_VERSION" ]; then
 fi
 case "$RELEASE_VERSION" in
   [0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FWEMBY_VERSION=1.0.7 后重试" ;;
+  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FWEMBY_VERSION=1.0.8 后重试" ;;
 esac
 RELEASE_TAG="v$RELEASE_VERSION"
 

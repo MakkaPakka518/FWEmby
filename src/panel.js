@@ -209,25 +209,52 @@ const HTML = `<!doctype html>
 <title>FWEmby 面板</title>
 <style>
 :root{--bg:#0e1116;--card:#161b22;--line:#242c36;--fg:#e6edf3;--dim:#8b949e;--acc:#3fb950;--blue:#58a6ff;--red:#f85149}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.wrap{max-width:1080px;margin:0 auto;padding:18px}
+*{box-sizing:border-box}
+html,body{max-width:100%;overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+.wrap{width:100%;max-width:1080px;margin:0 auto;padding:18px 18px calc(28px + env(safe-area-inset-bottom))}
 h1{font-size:19px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px;color:var(--blue)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-input,select,textarea,button{font:inherit;color:var(--fg);background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px;min-width:0}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;min-width:0}
+input,select,textarea,button{font:inherit;color:var(--fg);background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:8px 10px;max-width:100%;min-width:0}
 textarea{width:100%;min-height:90px;font-family:ui-monospace,Menlo,monospace;font-size:12px}
-button{cursor:pointer;background:#1f6feb;border-color:#1f6feb}button.ghost{background:transparent;border-color:var(--line)}
+button{cursor:pointer;background:#1f6feb;border-color:#1f6feb;flex-shrink:0}
+button.ghost{background:transparent;border-color:var(--line)}
 button.danger{background:transparent;border-color:#5a1f1f;color:var(--red)}
 button:active{transform:scale(.98)}
-table{width:100%;border-collapse:collapse;min-width:620px}.tblwrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
-.lname{min-width:140px}.lparam{min-width:200px}td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left;font-size:13px}
+table{width:100%;border-collapse:collapse}
+td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left;font-size:13px}
 th{color:var(--dim);font-weight:500}
-.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--dim)}
+.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--dim);word-break:break-all}
 .tag{display:inline-block;padding:2px 7px;border-radius:99px;border:1px solid var(--line);font-size:11px;color:var(--dim)}
 .ok{color:var(--acc)}.err{color:var(--red)}
 #login{max-width:340px;margin:12vh auto}
 .hint{color:var(--dim);font-size:12px}
 pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:280px;font-size:12px}
+.lib-list{display:flex;flex-direction:column;gap:10px}
+.lib-item{border:1px solid var(--line);border-radius:10px;padding:12px;background:#0d1117;min-width:0}
+.lib-top{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.lib-top .lname{flex:1;min-width:0;width:auto}
+.lib-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:8px;margin-bottom:8px}
+.lib-item label{display:block;font-size:11px;color:var(--dim);margin-bottom:3px}
+.lib-item select,.lib-item .lparam{width:100%}
+.lib-item .lparam{margin-top:0}
+.lib-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
+.lib-enable{display:flex!important;align-items:center;gap:6px;font-size:12px;color:var(--dim);margin:0!important}
+.lib-enable input{width:18px;height:18px;padding:0}
+@media(max-width:600px){
+ .wrap{padding:12px 12px calc(22px + env(safe-area-inset-bottom))}
+ .card{padding:14px;margin-bottom:12px}
+ .row{gap:8px}
+ .row>input,.row>select{flex:1 1 100%!important;width:100%}
+ .row>button{flex:1 1 auto}
+ #login{max-width:100%;margin:10vh auto 0;padding:0 4px}
+ #login .row>input{flex:1 1 0!important;width:auto}
+ #login .row>button{flex:0 0 auto}
+ .lib-grid{grid-template-columns:1fr}
+ table{font-size:12px}
+ td,th{padding:7px 4px}
+}
 </style></head><body>
 <div class="wrap">
 <div id="login" style="display:none"><div class="card"><h1>FWEmby</h1>
@@ -271,9 +298,8 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
 <div class="card"><h2>已加载模块</h2><div id="widgets"></div></div>
 
 <div class="card"><h2>库映射（每个模块 = 一个 Emby 库）</h2>
-<div class="tblwrap"><table><thead><tr><th>库名</th><th>模块</th><th>类型</th><th>参数</th><th>启用</th><th></th></tr></thead>
-<tbody id="libs"></tbody></table></div>
-<div class="hint" style="margin-top:8px">点「预览」可实测该模块是否能出数据；参数是该模块的默认参数（JSON）。</div></div>
+<div id="libs" class="lib-list"></div>
+<div class="hint" style="margin-top:8px">点「预览」可实测该模块是否能出数据；参数是该模块的默认参数（JSON），改动即时保存。</div></div>
 
 <div class="card"><h2>Emby 账号</h2>
 <table><thead><tr><th>用户名</th><th>ID</th><th></th></tr></thead><tbody id="users"></tbody></table>
@@ -303,12 +329,15 @@ async function boot(){
   '<div class="hint" style="margin-top:6px">播放器里选「Emby / 媒体服务器」，填上面地址，用下方账号登录。版本 '+esc(S.server.version)+'</div>';
  $('#widgets').innerHTML=(S.widgets.length?S.widgets:[]).map(w=>'<div style="margin-bottom:8px"><b>'+esc(w.title)+'</b> <span class="tag">'+esc(w.id)+'</span> <span class="tag">v'+esc(w.version)+'</span>'+
   '<div class="mono" style="margin-top:4px">'+ (w.modules||[]).map(m=>esc(m.id)+(m.type?' ('+esc(m.type)+')':'')).join('、') +'</div></div>').join('')||'<div class="hint">还没有模块，先在上面添加</div>';
- $('#libs').innerHTML=(S.libraries||[]).map(l=>'<tr><td><input class="lname" value="'+esc(l.name)+'" onchange="setLib(\\''+l.key+'\\',{name:this.value})" style="width:100%"></td>'+
-  '<td class="mono">'+esc(l.moduleId)+'</td><td><select onchange="setLib(\\''+l.key+'\\',{collection:this.value})">'+
-   ['movies','tvshows','mixed'].map(c=>'<option value="'+c+'"'+(l.collection===c?' selected':'')+'>'+c+'</option>').join('')+'</select></td>'+
-  '<td><input class="lparam" value="'+esc(JSON.stringify(l.params||{}))+'" onchange="setLib(\\''+l.key+'\\',{params:this.value})"></td>'+
-  '<td><input type="checkbox" '+(l.enabled!==false?'checked':'')+' onchange="setLib(\\''+l.key+'\\',{enabled:this.checked})"></td>'+
-  '<td><button class="ghost" onclick="preview(\\''+l.key+'\\')">预览</button></td></tr>').join('');
+ $('#libs').innerHTML=(S.libraries||[]).map(l=>'<div class="lib-item">'+
+  '<div class="lib-top"><input class="lname" value="'+esc(l.name)+'" placeholder="库名" onchange="setLib(\\''+l.key+'\\',{name:this.value})">'+
+  '<button class="ghost" onclick="preview(\\''+l.key+'\\')">预览</button></div>'+
+  '<div class="lib-grid"><div><label>模块</label><div class="mono" style="padding:8px 0">'+esc(l.moduleId)+'</div></div>'+
+  '<div><label>类型</label><select onchange="setLib(\\''+l.key+'\\',{collection:this.value})">'+
+   ['movies','tvshows','mixed'].map(c=>'<option value="'+c+'"'+(l.collection===c?' selected':'')+'>'+c+'</option>').join('')+'</select></div></div>'+
+  '<div><label>参数（JSON）</label><input class="lparam" value="'+esc(JSON.stringify(l.params||{}))+'" onchange="setLib(\\''+l.key+'\\',{params:this.value})"></div>'+
+  '<div class="lib-foot"><label class="lib-enable"><input type="checkbox" '+(l.enabled!==false?'checked':'')+' onchange="setLib(\\''+l.key+'\\',{enabled:this.checked})"> 启用</label>'+
+  '<span class="hint">改动即时保存</span></div></div>').join('')||'<div class="hint">还没有库映射，先在上面添加模块</div>';
  $('#users').innerHTML=(S.users||[]).map(u=>'<tr><td>'+esc(u.username)+'</td><td class="mono">'+esc(u.id)+'</td>'+
   '<td><button class="danger" onclick="delUser(\\''+u.id+'\\')">删除</button></td></tr>').join('')||'<tr><td colspan="3" class="hint">还没有账号，创建一个给播放器用</td></tr>';
  const s=(S.sources||[]).map(x=>'<span class="tag" style="margin-right:6px">'+esc(x.file)+' <a href="#" onclick="delSource(\\''+esc(x.file)+'\\');return false" style="color:var(--red)">×</a></span>').join('');
