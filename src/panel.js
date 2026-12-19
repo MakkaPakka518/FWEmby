@@ -332,18 +332,18 @@ function renderUpdate(u){
    $('#updbar').style.display='block';$('#updbtn').style.display='none';
    $('#updfill').style.width=(u.percent||0)+'%';
    $('#updphase').textContent=(u.phase||'')+' · '+(u.message||'')+' · '+(u.percent||0)+'%';
-   if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-12).join('\n');}
+   if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-12).join('\\n');}
    if(!updTimer)updTimer=setInterval(pollUpdate,1500);
  }else{
    if(updTimer){clearInterval(updTimer);updTimer=null;}
    if(u.status==='success'||u.status==='done'){
      $('#updbar').style.display='block';$('#updfill').style.width='100%';
      $('#updphase').innerHTML='<span class="ok">已更新到 '+esc(u.message||u.resultVersion||'')+'</span>';
-     if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-8).join('\n');}
+     if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-8).join('\\n');}
    }else if(u.status==='failed'){
      $('#updbar').style.display='block';
      $('#updphase').innerHTML='<span class="err">'+esc(u.message||'更新失败')+'</span>';
-     if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-10).join('\n');}
+     if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-10).join('\\n');}
    }
    $('#updbtn').style.display=u.hasUpdate?'inline-block':'none';
    $('#updmsg').textContent=u.hasUpdate?('发现新版本，可更新'):(u.remote?'已是最新':'');
