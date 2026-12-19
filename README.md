@@ -101,8 +101,23 @@ docker compose up -d --build
 | 项 | 值 |
 |---|---|
 | 类型 | Emby / 媒体服务器 |
-| 地址 | `http://<ip>:6789`（带 `/emby` 也可以） |
-| 账号 | 面板 → 「Emby 账号」里创建的（默认 `admin/admin`，**记得改**） |
+| 地址 | `http://<ip>:6789`（带 `/emby` 也可以；分组则填 `http://<ip>:6789/<后缀>` 或加 `/emby`） |
+| 账号 | 面板 → 当前分组「Emby 账号」里创建的（默认分组默认 `admin/admin`，**记得改**） |
+
+## 多分组（多个独立 Emby 服务器）
+
+面板顶部「Emby 分组」可创建多个分组，每个分组通过访问路径后缀区分，并拥有独立的模块、库映射、Emby 账号、收藏、观看进度和会话，数据互不共享。
+
+| 分组 | 访问地址（示例） |
+|---|---|
+| 默认分组 | `http://<ip>:6789` 或 `http://<ip>:6789/emby` |
+| 路径后缀 `maka` | `http://<ip>:6789/maka` 或 `http://<ip>:6789/maka/emby` |
+| 路径后缀 `capy` | `http://<ip>:6789/capy` 或 `http://<ip>:6789/capy/emby` |
+
+- 在面板创建分组后，先「切换管理」到该分组，再为它添加模块、库映射和 Emby 账号；不同分组可以使用不同模块，也可以各自使用独立账号。
+- 路径后缀只允许小写字母、数字、`-`、`_`（1–32 位），`panel`、`api`、`emby` 等为保留路径。
+- 默认分组保持 `/`、`/emby` 兼容，升级后原有配置与数据自动归入默认分组；删除分组不会删除默认分组。
+- 面板 `/panel` 与 `/api/panel` 始终在根路径，不随分组路径变化。
 
 ## 模块要求
 
@@ -151,7 +166,7 @@ docker compose up -d --build
   Referer，需要再加一层重写（`/Videos/{id}/index.m3u8` 改写为本地切片代理）。
 - Item ID 是 `fw` + sha1(moduleKey|link) 的 24 位，映射记录落 `data/items/<id>.json`；
   清空 items 目录会让已收藏的 ID 失效。
-- 播放进度只存内存，更新会丢（不影响播放）。
+- 收藏与观看进度持久化到 `data/userdata.json`，按分组隔离；更新服务不会丢失。
 - 面板密码明文存 `data/config.json`（600），公网务必加 HTTPS 反代。
 
 ## 文件
@@ -163,6 +178,6 @@ src/tmdb.js      Widget.tmdb.get（直连或 TMDB_PROXY）
 src/storage.js   Widget.storage / sharedCache
 src/emby.js      VideoItem → Emby Item / MediaSources
 src/server.js    Emby 路由 + 播放 302
-src/panel.js     面板（源管理、库映射、预览、账号）
+src/panel.js     面板（分组管理、源管理、库映射、预览、账号）
 lib/cheerio.js   从 IPA 内 bundle 提取的 cheerio，免 npm
 ```

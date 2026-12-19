@@ -76,8 +76,8 @@ class WidgetRuntime {
     return out;
   }
 
-  loadFile(file) {
-    return this.loadSource(fs.readFileSync(file, 'utf8'), { file });
+  loadFile(file, opts = {}) {
+    return this.loadSource(fs.readFileSync(file, 'utf8'), { file, ...opts });
   }
 
   loadSource(rawSrc, meta = {}) {
@@ -157,8 +157,10 @@ class WidgetRuntime {
     const metaObj = fw.meta;
     if (!metaObj || !metaObj.id) throw new Error('缺少 WidgetMetadata（或未定义 id）');
 
+    const entryId = meta.widgetId || metaObj.id;
     const entry = {
-      id: metaObj.id,
+      id: entryId,
+      metaId: metaObj.id,
       meta: metaObj,
       ctx,
       get: fw.get,
@@ -167,8 +169,8 @@ class WidgetRuntime {
       loadedAt: Date.now(),
       sourceLength: src.length,
     };
-    this.widgets.set(metaObj.id, entry);
-    return metaObj.id;
+    this.widgets.set(entryId, entry);
+    return entryId;
   }
 
   list() {
@@ -177,6 +179,7 @@ class WidgetRuntime {
       for (const m of w.meta.modules || []) if (m.functionName) funcs.add(m.functionName);
       return {
         id: w.id,
+        metaId: w.metaId || w.meta.id,
         title: w.meta.title,
         version: w.meta.version,
         requiredVersion: w.meta.requiredVersion,

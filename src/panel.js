@@ -1,5 +1,5 @@
 'use strict';
-// 面板：源管理、模块映射、账号、预览
+// 面板：分组管理、源管理、模块映射、账号、预览
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const COOKIE = 'fwemby_panel';
 const PORT_OF = (req) => (req && req.socket && req.socket.localPort) || 6789;
 const DATA_DIR = process.env.FWEMBY_DATA || path.join(__dirname, '..', 'data');
+const WIDGETS_DIR = path.join(__dirname, '..', 'widgets');
 const TOKEN_FILE = path.join(DATA_DIR, 'panel-token');
 let panelToken = null;
 function currentToken() {
@@ -25,11 +26,13 @@ function setCookie(res, value) {
   res.setHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
 }
 
+const RESERVED_SLUGS = new Set(['panel', 'api', 'emby', 'system', 'users', 'items', 'shows', 'videos', 'sessions', 'search', 'genres', 'branding', 'library', 'devices', 'studios', 'persons', 'web', 'favicon.ico']);
+
 async function handle(req, res, p, url, ctx) {
-  const { cfg, store, runtime, send, readBody, baseUrl, VERSION, updater } = ctx;
+  const { cfg, store, send, readBody, baseUrl, VERSION, updater, allGroups, defaultGroup, groupBySlug, groupPath, runtimeFor, reloadRuntime, dropRuntime } = ctx;
   res.setHeader('Cache-Control', 'no-store');
 
-  // 登录
+  // 登录（面板密码全局共用）
   if (p === '/api/panel/login' && req.method === 'POST') {
     const body = await readBody(req);
     if (String(body.password || '') === String(cfg.panelPassword)) {
@@ -48,30 +51,88 @@ async function handle(req, res, p, url, ctx) {
 
   if (!panelAuthed(req)) return send(res, 401, { error: 'unauthorized' });
 
+  function pickGroup(body) {
+    const slug = body && body.group !== undefined ? String(body.group) : (url.searchParams.get('group') || '');
+    return groupBySlug(slug) || defaultGroup();
+  }
+
   if (p === '/api/panel/state') {
-    return send(res, 200, {
-      server: { name: cfg.serverName, id: cfg.serverId, version: VERSION, embyUrl: baseUrl(req) + '/emby' },
-      update: updater ? updater.publicSnapshot(store.DATA, VERSION) : null,
-      sources: cfg.sources || [],
-      libraries: (cfg.libraries || []).map((l) => ({
-        ...l, handler: handlerOf(l), viewId: store.viewId(l.key),
-      })),
-      users: (cfg.users || []).map((u) => ({ id: u.id, username: u.username })),
-      widgets: runtime.list().map((w) => ({
-        id: w.id, title: w.title, version: w.version, file: w.file,
-        modules: (w.modules || []).map((m) => ({
-          id: m.id, title: m.title, type: m.type || null,
-          functionName: m.functionName, params: (m.params || []).map((x) => ({ name: x.name, title: x.title, type: x.type, value: x.value, default: x.default })),
-          cacheDuration: m.cacheDuration,
+    const groups = allGroups().map((g) => {
+      const rt = runtimeFor(g);
+      return {
+        slug: g.slug || '',
+        name: g.name || (g.slug || '默认分组'),
+        serverName: g.serverName || 'FWEmby',
+        serverId: g.serverId,
+        path: groupPath(g) || '/',
+        embyUrl: baseUrl(req) + groupPath(g) + '/emby',
+        sources: g.sources || [],
+        libraries: (g.libraries || []).map((l) => ({
+          ...l, handler: handlerOf(l), viewId: store.viewId(l.key),
         })),
-        search: w.search ? { functionName: w.search.functionName, title: w.search.title } : null,
-      })),
+        users: (g.users || []).map((u) => ({ id: u.id, username: u.username })),
+        widgets: rt.list().map((w) => ({
+          id: w.id, metaId: w.metaId || w.id, title: w.title, version: w.version, file: w.file,
+          modules: (w.modules || []).map((m) => ({
+            id: m.id, title: m.title, type: m.type || null,
+            functionName: m.functionName, params: (m.params || []).map((x) => ({ name: x.name, title: x.title, type: x.type, value: x.value, default: x.default })),
+            cacheDuration: m.cacheDuration,
+          })),
+          search: w.search ? { functionName: w.search.functionName, title: w.search.title } : null,
+        })),
+      };
+    });
+    return send(res, 200, {
+      version: VERSION,
+      update: updater ? updater.publicSnapshot(store.DATA, VERSION) : null,
+      groups,
     });
   }
 
-  // 添加源
+  // ---------- 分组 ----------
+  if (p === '/api/panel/groups' && req.method === 'POST') {
+    const body = await readBody(req);
+    const name = String(body.name || '').trim();
+    const slug = String(body.slug || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug)) return send(res, 400, { error: '路径后缀只能用小写字母、数字、-、_（1-32 位）' });
+    if (RESERVED_SLUGS.has(slug)) return send(res, 400, { error: '该路径后缀为保留路径' });
+    if (groupBySlug(slug)) return send(res, 400, { error: '该路径后缀已存在' });
+    const displayName = name || slug;
+    const g = {
+      slug, name: displayName,
+      serverName: String(body.serverName || '').trim() || ('FWEmby · ' + displayName),
+      serverId: crypto.randomBytes(8).toString('hex'),
+      sources: [], libraries: [], users: [], createdAt: Date.now(),
+    };
+    allGroups().push(g);
+    store.save();
+    return send(res, 200, { ok: true, group: g });
+  }
+  if (p === '/api/panel/groups/update' && req.method === 'POST') {
+    const body = await readBody(req);
+    const g = groupBySlug(String(body.slug || ''));
+    if (!g) return send(res, 404, { error: '分组不存在' });
+    if (body.name !== undefined) { const n = String(body.name).trim(); if (n) g.name = n; }
+    if (body.serverName !== undefined) { const n = String(body.serverName).trim(); if (n) g.serverName = n; }
+    store.save();
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/panel/groups' && req.method === 'DELETE') {
+    const slug = url.searchParams.get('slug');
+    if (slug === null || slug === '') return send(res, 400, { error: '默认分组不可删除' });
+    const g = groupBySlug(slug);
+    if (!g) return send(res, 404, { error: '分组不存在' });
+    const idx = allGroups().findIndex((x) => x.slug === slug);
+    if (idx >= 0) allGroups().splice(idx, 1);
+    if (dropRuntime) dropRuntime(slug);
+    store.save();
+    return send(res, 200, { ok: true });
+  }
+
+  // ---------- 模块源（按分组独立） ----------
   if (p === '/api/panel/sources' && req.method === 'POST') {
     const body = await readBody(req, 8 * 1024 * 1024);
+    const group = pickGroup(body);
     let content = body.content || '';
     let name = String(body.name || '');
     if (!content && body.url) {
@@ -83,40 +144,53 @@ async function handle(req, res, p, url, ctx) {
     if (!content) return send(res, 400, { error: '缺少 content 或 url' });
     name = (name || 'widget').replace(/[^\w.-]/g, '_');
     if (!name.endsWith('.js')) name += '.js';
-    const dir = path.join(__dirname, '..', 'widgets');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, name);
-    fs.writeFileSync(file, content);
+    const relFile = group.slug ? (group.slug + '/' + name) : name;
+    const absFile = path.join(WIDGETS_DIR, relFile);
+    fs.mkdirSync(path.dirname(absFile), { recursive: true });
+    fs.writeFileSync(absFile, content);
+    const old = (group.sources || []).find((s) => s.file === relFile);
+    const rt = runtimeFor(group);
+    const widOpt = old && old.widgetId ? old.widgetId : (group.slug ? ('grp:' + group.slug + ':' + name) : null);
     let widgetId;
-    try { widgetId = runtime.loadFile(file); } catch (e) { return send(res, 400, { error: '加载失败: ' + e.message }); }
-    const meta = runtime.get(widgetId).meta;
-    cfg.sources = (cfg.sources || []).filter((s) => s.file !== name);
-    cfg.sources.push({ file: name, widgetId, title: meta.title, version: meta.version, enabled: true, addedAt: Date.now() });
-    // 自动把该 widget 的列表类模块登记为库
+    try {
+      widgetId = widOpt ? rt.loadFile(absFile, { widgetId: widOpt }) : rt.loadFile(absFile);
+    } catch (e) { return send(res, 400, { error: '加载失败: ' + e.message }); }
+    const meta = rt.get(widgetId).meta;
+    if (old && old.widgetId && old.widgetId !== widgetId) {
+      group.libraries = (group.libraries || []).filter((l) => l.widgetId !== old.widgetId);
+    }
+    group.sources = (group.sources || []).filter((s) => s.file !== relFile);
+    group.sources.push({
+      file: relFile, widgetId, title: meta.title, version: meta.version,
+      enabled: true, addedAt: Date.now(), group: group.slug || '',
+    });
+    // 自动把该 widget 的列表类模块登记为当前分组的库
     for (const m of meta.modules || []) {
       if (m.type === 'stream' || m.type === 'danmu' || m.type === 'subtitle') continue;
       const key = widgetId + '/' + m.id;
-      if (!(cfg.libraries || []).some((l) => l.key === key)) {
-        cfg.libraries.push({
-          key, widgetId, moduleId: m.id,
+      if (!(group.libraries || []).some((l) => l.key === key)) {
+        group.libraries.push({
+          key, widgetId, moduleId: m.id, group: group.slug || '',
           name: `${meta.title} · ${m.title}`,
-          collection: 'movies', enabled: true, params: {}, order: cfg.libraries.length,
+          collection: 'movies', enabled: true, params: {}, order: group.libraries.length,
         });
       }
     }
     store.save();
-    return send(res, 200, { ok: true, widgetId, title: meta.title });
+    reloadRuntime(group);
+    return send(res, 200, { ok: true, widgetId, title: meta.title, group: group.slug || '' });
   }
 
   if (p === '/api/panel/sources' && req.method === 'DELETE') {
+    const group = pickGroup({});
     const file = url.searchParams.get('file') || '';
-    const s = (cfg.sources || []).find((x) => x.file === file);
+    const s = (group.sources || []).find((x) => x.file === file);
     if (s) {
-      cfg.sources = cfg.sources.filter((x) => x.file !== file);
-      cfg.libraries = (cfg.libraries || []).filter((l) => l.widgetId !== s.widgetId);
-      runtime.remove(s.widgetId);
-      try { fs.unlinkSync(path.join(__dirname, '..', 'widgets', file)); } catch {}
+      group.sources = (group.sources || []).filter((x) => x.file !== file);
+      group.libraries = (group.libraries || []).filter((l) => l.widgetId !== s.widgetId);
+      try { fs.unlinkSync(path.join(WIDGETS_DIR, file)); } catch {}
       store.save();
+      reloadRuntime(group);
     }
     return send(res, 200, { ok: true });
   }
@@ -124,7 +198,8 @@ async function handle(req, res, p, url, ctx) {
   // 更新库配置
   if (p === '/api/panel/libraries' && req.method === 'POST') {
     const body = await readBody(req);
-    const lib = (cfg.libraries || []).find((l) => l.key === body.key);
+    const group = pickGroup(body);
+    const lib = (group.libraries || []).find((l) => l.key === body.key);
     if (!lib) return send(res, 404, { error: 'library not found' });
     for (const k of ['name', 'collection', 'enabled', 'params', 'order']) {
       if (body[k] !== undefined) lib[k] = body[k];
@@ -136,34 +211,38 @@ async function handle(req, res, p, url, ctx) {
   // 预览
   if (p === '/api/panel/preview' && req.method === 'POST') {
     const body = await readBody(req);
-    const lib = (cfg.libraries || []).find((l) => l.key === body.key);
+    const group = pickGroup(body);
+    const lib = (group.libraries || []).find((l) => l.key === body.key);
     if (!lib) return send(res, 404, { error: 'library not found' });
-    const w = runtime.get(lib.widgetId);
+    const rt = runtimeFor(group);
+    const w = rt.get(lib.widgetId);
     if (!w) return send(res, 400, { error: 'widget 未加载' });
     const mod = (w.meta.modules || []).find((m) => m.id === lib.moduleId);
     const params = { ...(lib.params || {}), ...(body.params || {}) };
     for (const pr of (mod && mod.params) || []) if (params[pr.name] === undefined && pr.value !== undefined) params[pr.name] = pr.value;
     if (body.page) params.page = body.page;
     try {
-      const out = await runtime.invoke(lib.widgetId, (mod && mod.functionName) || 'loadList', params, { timeout: 60000 });
+      const out = await rt.invoke(lib.widgetId, (mod && mod.functionName) || 'loadList', params, { timeout: 60000 });
       return send(res, 200, { elapsedMs: out.elapsedMs, count: Array.isArray(out.result) ? out.result.length : 0, items: (out.result || []).slice(0, 8) });
     } catch (e) {
       return send(res, 500, { error: e.message });
     }
   }
 
-  // 账号
+  // 账号（按分组独立）
   if (p === '/api/panel/users' && req.method === 'POST') {
     const body = await readBody(req);
+    const group = pickGroup(body);
     const username = String(body.username || '').trim();
     const password = String(body.password || '');
     if (!username || password.length < 4) return send(res, 400, { error: '用户名必填，密码至少 4 位' });
-    const u = store.addUser(username, password);
-    return send(res, 200, { ok: true, id: u.id, username: u.username });
+    const u = store.addUser(username, password, group);
+    return send(res, 200, { ok: true, id: u.id, username: u.username, group: group.slug || '' });
   }
   if (p === '/api/panel/users' && req.method === 'DELETE') {
+    const group = pickGroup({});
     const id = url.searchParams.get('id');
-    cfg.users = (cfg.users || []).filter((u) => u.id !== id);
+    group.users = (group.users || []).filter((u) => u.id !== id);
     store.save();
     return send(res, 200, { ok: true });
   }
@@ -231,6 +310,11 @@ th{color:var(--dim);font-weight:500}
 #login{max-width:340px;margin:12vh auto}
 .hint{color:var(--dim);font-size:12px}
 pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:280px;font-size:12px}
+.group-list{display:flex;flex-direction:column;gap:8px}
+.group-item{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#0d1117;display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap;min-width:0}
+.group-item.active{border-color:var(--blue)}
+.group-item .gmeta{min-width:0;flex:1}
+.group-item .gtitle{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .lib-list{display:flex;flex-direction:column;gap:10px}
 .lib-item{border:1px solid var(--line);border-radius:10px;padding:12px;background:#0d1117;min-width:0}
 .lib-top{display:flex;gap:8px;align-items:center;margin-bottom:8px}
@@ -264,8 +348,15 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
 
 <div id="app" style="display:none">
 <div class="row" style="justify-content:space-between"><div><h1>FWEmby</h1>
-<div class="hint">把 Forward 资源模块伪装成 Emby，任何支持 Emby 的播放器可直接播放</div></div>
+<div class="hint">把 Forward 资源模块伪装成 Emby，支持多分组多服务器，数据互不共享</div></div>
 <button class="ghost" onclick="logout()">退出</button></div>
+
+<div class="card"><h2>Emby 分组（多服务器）</h2>
+<div id="groups" class="group-list"></div>
+<div class="hint" style="margin-top:8px">每个分组有独立的访问路径、模块、库映射、账号和观看数据；默认分组路径为 /。</div>
+<div class="row" style="margin-top:10px"><input id="gname" placeholder="分组名称，如 瓜子">
+<input id="gslug" placeholder="路径后缀，如 maka"><button onclick="addGroup()">创建分组</button></div>
+<div id="gmsg" class="hint"></div></div>
 
 <div class="card"><h2>连接信息</h2>
 <div id="conn"></div></div>
@@ -283,6 +374,7 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
 </div>
 
 <div class="card"><h2>添加 Forward 模块</h2>
+<div class="hint" style="margin-bottom:8px">当前添加到分组：<b id="curgroup"></b></div>
 <div class="row"><input id="srcUrl" placeholder="模块 JS 地址 https://..." style="flex:1">
 <button onclick="addSourceUrl()">从 URL 添加</button></div>
 <div style="height:8px"></div>
@@ -318,18 +410,28 @@ const api=async(path,opt)=>{const init=opt&&opt.body?{method:opt.method||'POST',
  const r=await fetch(path,init);
  const j=await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error||j.ErrorMessage||r.status); return j;};
 let S={};
+let G=localStorage.getItem('fw_group')||'';
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function curGroup(){return (S.groups||[]).find(g=>g.slug===G)||(S.groups||[])[0]||{slug:'',libraries:[],sources:[],users:[],widgets:[],name:'默认分组',path:'/',embyUrl:''}}
 async function login(){try{await api('/api/panel/login',{body:{password:$('#pw').value}});await boot();}catch(e){$('#loginmsg').textContent=e.message}}
 async function logout(){await api('/api/panel/logout',{method:'POST'});location.reload()}
 async function boot(){
  try{S=await api('/api/panel/state');}catch(e){$('#login').style.display='block';return}
+ if(!(S.groups||[]).some(g=>g.slug===G)){G=((S.groups||[]).find(g=>!g.slug)||(S.groups||[])[0]||{slug:''}).slug||'';localStorage.setItem('fw_group',G);}
+ const cg=curGroup();
  $('#login').style.display='none';$('#app').style.display='block';
  renderUpdate(S.update);
- $('#conn').innerHTML='<div class="mono">服务器地址（Emby）：'+esc(S.server.embyUrl)+'</div>'+
-  '<div class="hint" style="margin-top:6px">播放器里选「Emby / 媒体服务器」，填上面地址，用下方账号登录。版本 '+esc(S.server.version)+'</div>';
- $('#widgets').innerHTML=(S.widgets.length?S.widgets:[]).map(w=>'<div style="margin-bottom:8px"><b>'+esc(w.title)+'</b> <span class="tag">'+esc(w.id)+'</span> <span class="tag">v'+esc(w.version)+'</span>'+
-  '<div class="mono" style="margin-top:4px">'+ (w.modules||[]).map(m=>esc(m.id)+(m.type?' ('+esc(m.type)+')':'')).join('、') +'</div></div>').join('')||'<div class="hint">还没有模块，先在上面添加</div>';
- $('#libs').innerHTML=(S.libraries||[]).map(l=>'<div class="lib-item">'+
+ $('#groups').innerHTML=(S.groups||[]).map(g=>'<div class="group-item'+(g.slug===G?' active':'')+'"><div class="gmeta"><div class="gtitle"><b>'+esc(g.name)+'</b><span class="tag">'+esc(g.path)+'</span></div>'+
+  '<div class="mono">'+esc(g.embyUrl)+'</div></div><div class="row">'+
+  '<button class="ghost" onclick="switchGroup(\\''+esc(g.slug)+'\\')">'+(g.slug===G?'当前管理':'切换管理')+'</button>'+
+  (g.slug?'<button class="danger" onclick="delGroup(\\''+esc(g.slug)+'\\')">删除</button>':'')+'</div></div>').join('');
+ $('#conn').innerHTML='<div class="mono">分组：'+esc(cg.name)+'（路径 '+esc(cg.path)+'）</div>'+
+  '<div class="mono" style="margin-top:4px">服务器地址（Emby）：'+esc(cg.embyUrl)+'</div>'+
+  '<div class="hint" style="margin-top:6px">播放器里选「Emby / 媒体服务器」，填上面地址，用下方该分组的账号登录。版本 '+esc(S.version)+'</div>';
+ $('#curgroup').textContent=cg.name+'（'+cg.path+'）';
+ $('#widgets').innerHTML=(cg.widgets||[]).map(w=>'<div style="margin-bottom:8px"><b>'+esc(w.title)+'</b> <span class="tag">'+esc(w.metaId||w.id)+'</span> <span class="tag">v'+esc(w.version)+'</span>'+
+  '<div class="mono" style="margin-top:4px">'+ (w.modules||[]).map(m=>esc(m.id)+(m.type?' ('+esc(m.type)+')':'')).join('、') +'</div></div>').join('')||'<div class="hint">当前分组还没有模块，先在上面添加</div>';
+ $('#libs').innerHTML=(cg.libraries||[]).map(l=>'<div class="lib-item">'+
   '<div class="lib-top"><input class="lname" value="'+esc(l.name)+'" placeholder="库名" onchange="setLib(\\''+l.key+'\\',{name:this.value})">'+
   '<button class="ghost" onclick="preview(\\''+l.key+'\\')">预览</button></div>'+
   '<div class="lib-grid"><div><label>模块</label><div class="mono" style="padding:8px 0">'+esc(l.moduleId)+'</div></div>'+
@@ -337,23 +439,27 @@ async function boot(){
    ['movies','tvshows','mixed'].map(c=>'<option value="'+c+'"'+(l.collection===c?' selected':'')+'>'+c+'</option>').join('')+'</select></div></div>'+
   '<div><label>参数（JSON）</label><input class="lparam" value="'+esc(JSON.stringify(l.params||{}))+'" onchange="setLib(\\''+l.key+'\\',{params:this.value})"></div>'+
   '<div class="lib-foot"><label class="lib-enable"><input type="checkbox" '+(l.enabled!==false?'checked':'')+' onchange="setLib(\\''+l.key+'\\',{enabled:this.checked})"> 启用</label>'+
-  '<span class="hint">改动即时保存</span></div></div>').join('')||'<div class="hint">还没有库映射，先在上面添加模块</div>';
- $('#users').innerHTML=(S.users||[]).map(u=>'<tr><td>'+esc(u.username)+'</td><td class="mono">'+esc(u.id)+'</td>'+
-  '<td><button class="danger" onclick="delUser(\\''+u.id+'\\')">删除</button></td></tr>').join('')||'<tr><td colspan="3" class="hint">还没有账号，创建一个给播放器用</td></tr>';
- const s=(S.sources||[]).map(x=>'<span class="tag" style="margin-right:6px">'+esc(x.file)+' <a href="#" onclick="delSource(\\''+esc(x.file)+'\\');return false" style="color:var(--red)">×</a></span>').join('');
+  '<span class="hint">改动即时保存</span></div></div>').join('')||'<div class="hint">当前分组还没有库映射，先在上面添加模块</div>';
+ $('#users').innerHTML=(cg.users||[]).map(u=>'<tr><td>'+esc(u.username)+'</td><td class="mono">'+esc(u.id)+'</td>'+
+  '<td><button class="danger" onclick="delUser(\\''+u.id+'\\')">删除</button></td></tr>').join('')||'<tr><td colspan="3" class="hint">当前分组还没有账号，创建一个给播放器用</td></tr>';
+ const s=(cg.sources||[]).map(x=>'<span class="tag" style="margin-right:6px">'+esc(x.file)+' <a href="#" onclick="delSource(\\''+esc(x.file)+'\\');return false" style="color:var(--red)">×</a></span>').join('');
  $('#srcMsg').innerHTML=s;
+ $('#userMsg').textContent='';
 }
+async function switchGroup(slug){G=slug;localStorage.setItem('fw_group',G);await boot()}
+async function addGroup(){try{const r=await api('/api/panel/groups',{body:{name:$('#gname').value,slug:$('#gslug').value}});$('#gname').value='';$('#gslug').value='';G=r.group.slug;localStorage.setItem('fw_group',G);$('#gmsg').textContent='已创建分组 /'+r.group.slug;await boot()}catch(e){$('#gmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function delGroup(slug){if(!confirm('删除分组 /'+slug+'？该分组的模块/库/账号/观看数据配置将被移除。'))return;try{await api('/api/panel/groups?slug='+encodeURIComponent(slug),{method:'DELETE'});if(G===slug){G='';localStorage.setItem('fw_group','')}await boot()}catch(e){alert(e.message)}}
 async function addSourceUrl(){const u=$('#srcUrl').value.trim();if(!u)return;$('#srcMsg').textContent='下载中…';
- try{const r=await api('/api/panel/sources',{body:{url:u}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+ try{const r=await api('/api/panel/sources',{body:{group:G,url:u}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
 function addSourceFile(inp){const f=inp.files[0];if(!f)return;const rd=new FileReader();
- rd.onload=async()=>{try{const r=await api('/api/panel/sources',{body:{name:f.name,content:rd.result}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}};rd.readAsText(f)}
+ rd.onload=async()=>{try{const r=await api('/api/panel/sources',{body:{group:G,name:f.name,content:rd.result}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}};rd.readAsText(f)}
 async function addSourcePaste(){const c=$('#srcPaste').value.trim();if(!c)return;
- try{const r=await api('/api/panel/sources',{body:{name:$('#srcName').value||'pasted',content:c}});$('#srcMsg').textContent='已添加 '+r.title;$('#srcPaste').value='';boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
-async function delSource(f){if(!confirm('删除模块 '+f+' ?'))return;await api('/api/panel/sources?file='+encodeURIComponent(f),{method:'DELETE'});boot()}
-async function setLib(key,patch){try{await api('/api/panel/libraries',{body:{key,...patch}});S=await api('/api/panel/state');}catch(e){alert(e.message)}}
-async function preview(key){try{const r=await api('/api/panel/preview',{body:{key,page:1}});alert('耗时 '+r.elapsedMs+'ms，共 '+r.count+' 条\\n\\n'+JSON.stringify(r.items.slice(0,3),null,1).slice(0,1200))}catch(e){alert('失败: '+e.message)}}
-async function addUser(){try{const r=await api('/api/panel/users',{body:{username:$('#nu').value,password:$('#np').value}});$('#userMsg').textContent='已创建 '+r.username;boot()}catch(e){$('#userMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
-async function delUser(id){if(!confirm('删除该账号?'))return;await api('/api/panel/users?id='+id,{method:'DELETE'});boot()}
+ try{const r=await api('/api/panel/sources',{body:{group:G,name:$('#srcName').value||'pasted',content:c}});$('#srcMsg').textContent='已添加 '+r.title;$('#srcPaste').value='';boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function delSource(f){if(!confirm('从当前分组删除模块 '+f+' ?'))return;await api('/api/panel/sources?group='+encodeURIComponent(G)+'&file='+encodeURIComponent(f),{method:'DELETE'});boot()}
+async function setLib(key,patch){try{await api('/api/panel/libraries',{body:{group:G,key,...patch}});S=await api('/api/panel/state');await boot()}catch(e){alert(e.message)}}
+async function preview(key){try{const r=await api('/api/panel/preview',{body:{group:G,key,page:1}});alert('耗时 '+r.elapsedMs+'ms，共 '+r.count+' 条\\n\\n'+JSON.stringify(r.items.slice(0,3),null,1).slice(0,1200))}catch(e){alert('失败: '+e.message)}}
+async function addUser(){try{const r=await api('/api/panel/users',{body:{group:G,username:$('#nu').value,password:$('#np').value}});$('#userMsg').textContent='已创建 '+r.username;boot()}catch(e){$('#userMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function delUser(id){if(!confirm('删除该账号?'))return;await api('/api/panel/users?group='+encodeURIComponent(G)+'&id='+id,{method:'DELETE'});boot()}
 async function changePw(){try{await api('/api/panel/password',{body:{old:$('#op').value,new:$('#nwp').value}});$('#pwMsg').textContent='已修改'}catch(e){$('#pwMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
 let updTimer=null;
 function renderUpdate(u){

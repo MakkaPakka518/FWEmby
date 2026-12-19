@@ -18,13 +18,13 @@ const updater = require('./updater');
 const VERSION = updater.currentVersion(path.join(__dirname, '..')) || require('../package.json').version || '0.0.0';
 
 const cfg = store.load();
-const runtime = new WidgetRuntime({ widgetDir: path.join(__dirname, '..', 'widgets') });
+const WIDGETS_DIR = path.join(__dirname, '..', 'widgets');
 
 // ---------- 缓存 ----------
 const listCache = new Map();   // key -> { at, items }
 const detailCache = new Map(); // link -> { at, item }
 const probeCache = new Map();  // url -> { at, data }
-const userDB = new Map();      // uid|id -> userdata
+const userDB = new Map();      // 分组前缀 + uid|id -> userdata
 const USERDATA_FILE = path.join(store.DATA, 'userdata.json');
 let udSaveTimer = null;
 function loadUserData() {
@@ -45,6 +45,44 @@ loadUserData();
 const LIST_TTL = 5 * 60 * 1000;
 const DETAIL_TTL = 5 * 60 * 1000;
 const PROBE_TTL = 30 * 60 * 1000;
+
+// ---------- 分组 / 运行时 ----------
+function allGroups() { return cfg.groups || []; }
+function defaultGroup() { return allGroups().find((g) => (g.slug || '') === '') || allGroups()[0]; }
+function groupBySlug(slug) { return allGroups().find((g) => (g.slug || '') === (slug || '')); }
+function groupPath(group) { return group && group.slug ? '/' + group.slug : ''; }
+function udbFor(group) {
+  const pfx = group && group.slug ? group.slug + '\u0001' : '';
+  return {
+    get(k) { return userDB.get(pfx + k); },
+    set(k, v) { userDB.set(pfx + k, v); },
+    delete(k) { userDB.delete(pfx + k); },
+  };
+}
+
+const runtimes = new Map(); // slug -> WidgetRuntime
+function runtimeFor(group) {
+  const g = group || defaultGroup();
+  const key = g.slug || '';
+  if (runtimes.has(key)) return runtimes.get(key);
+  const rt = new WidgetRuntime({});
+  for (const s of g.sources || []) {
+    if (s.enabled === false) continue;
+    try {
+      const fp = path.join(WIDGETS_DIR, s.file);
+      if (key === '') rt.loadFile(fp);
+      else rt.loadFile(fp, { widgetId: s.widgetId || ('grp:' + key + ':' + s.file) });
+    } catch (e) { console.error('[source]', key || '(default)', s.file, e.message); }
+  }
+  runtimes.set(key, rt);
+  return rt;
+}
+function reloadRuntime(group) {
+  const key = (group && group.slug) || '';
+  runtimes.delete(key);
+  return runtimeFor(group);
+}
+function dropRuntime(slug) { runtimes.delete((slug || '')); }
 
 // ---------- 工具 ----------
 function send(res, status, body, type) {
@@ -92,22 +130,48 @@ function tokenOf(req, url) {
 }
 
 // ---------- 库 / 模块解析 ----------
-function enabledLibraries() { return (cfg.libraries || []).filter((l) => l.enabled !== false); }
-
-function libraryByKey(key) { return (cfg.libraries || []).find((l) => l.key === key); }
-
-function libraryFromViewId(id) {
-  return enabledLibraries().find((l) => store.viewId(l.key) === id) || null;
+function enabledLibraries(group) {
+  return ((group || defaultGroup()).libraries || []).filter((l) => l.enabled !== false);
 }
 
-function moduleMetaOf(widgetId, moduleId) {
-  const w = runtime.get(widgetId);
+function libraryByKey(key) {
+  for (const g of allGroups()) {
+    for (const l of g.libraries || []) if (l.key === key) return l;
+  }
+  return null;
+}
+
+function groupOfLib(lib) {
+  if (!lib) return defaultGroup();
+  if (lib.group !== undefined) return groupBySlug(lib.group) || defaultGroup();
+  return defaultGroup();
+}
+
+function recordGroup(rec) {
+  if (!rec) return defaultGroup();
+  if (rec.group !== undefined) return groupBySlug(rec.group) || defaultGroup();
+  return groupOfLib(libraryByKey(rec.moduleKey));
+}
+function recordInGroup(rec, group) {
+  return !!rec && ((rec.group !== undefined ? rec.group : '') === ((group && group.slug) || ''));
+}
+
+function libraryFromViewId(id) {
+  for (const g of allGroups()) {
+    const lib = enabledLibraries(g).find((l) => store.viewId(l.key) === id);
+    if (lib) return lib;
+  }
+  return null;
+}
+
+function moduleMetaOf(group, widgetId, moduleId) {
+  const w = runtimeFor(group).get(widgetId);
   if (!w) return null;
   return (w.meta.modules || []).find((m) => m.id === moduleId) || null;
 }
 
-function moduleParams(lib) {
-  const meta = moduleMetaOf(lib.widgetId, lib.moduleId);
+function moduleParams(group, lib) {
+  const meta = moduleMetaOf(group, lib.widgetId, lib.moduleId);
   const out = {};
   for (const p of (meta && meta.params) || []) {
     if (p.default !== undefined) out[p.name] = p.default;
@@ -116,60 +180,64 @@ function moduleParams(lib) {
   return { ...out, ...(lib.params || {}) };
 }
 
-async function callModule(lib, functionName, params) {
-  const w = runtime.get(lib.widgetId);
+async function callModule(group, lib, functionName, params) {
+  const rt = runtimeFor(group);
+  const w = rt.get(lib.widgetId);
   if (!w) throw new Error(`widget 未加载: ${lib.widgetId}`);
-  return runtime.invoke(lib.widgetId, functionName, params, { timeout: 60000 });
+  return rt.invoke(lib.widgetId, functionName, params, { timeout: 60000 });
 }
 
-async function loadList(lib, page = 1) {
-  const key = lib.key + '|' + page;
+async function loadList(group, lib, page = 1) {
+  const key = ((group && group.slug) || '') + '|' + lib.key + '|' + page;
   const hit = listCache.get(key);
   if (hit && Date.now() - hit.at < LIST_TTL) return hit.items;
-  const meta = moduleMetaOf(lib.widgetId, lib.moduleId);
+  const meta = moduleMetaOf(group, lib.widgetId, lib.moduleId);
   const fn = (meta && meta.functionName) || 'loadList';
-  const params = { ...moduleParams(lib), page };
-  const { result } = await callModule(lib, fn, params);
+  const params = { ...moduleParams(group, lib), page };
+  const { result } = await callModule(group, lib, fn, params);
   const items = Array.isArray(result) ? result : [];
   listCache.set(key, { at: Date.now(), items });
   return items;
 }
 
-async function searchModule(lib, keyword, page = 1) {
-  const w = runtime.get(lib.widgetId);
+async function searchModule(group, lib, keyword, page = 1) {
+  const rt = runtimeFor(group);
+  const w = rt.get(lib.widgetId);
   if (!w || !w.meta.search || !w.meta.search.functionName) return [];
-  const params = { ...moduleParams(lib), ...(w.meta.search.params || []).reduce((a, p) => a, {}), keyword, page };
-  const { result } = await callModule(lib, w.meta.search.functionName, params);
+  const params = { ...moduleParams(group, lib), keyword, page };
+  const { result } = await callModule(group, lib, w.meta.search.functionName, params);
   return Array.isArray(result) ? result : [];
 }
 
-async function loadDetail(lib, link) {
-  const key = lib.key + '|' + link;
+async function loadDetail(group, lib, link) {
+  const key = ((group && group.slug) || '') + '|' + lib.key + '|' + link;
   const hit = detailCache.get(key);
   if (hit && Date.now() - hit.at < DETAIL_TTL) return hit.item;
-  const { result } = await callModule(lib, 'loadDetail', link);
+  const { result } = await callModule(group, lib, 'loadDetail', link);
   detailCache.set(key, { at: Date.now(), item: result || {} });
   return result || {};
 }
 
-async function loadResource(lib, epLink, episode) {
-  const w = runtime.get(lib.widgetId);
+async function loadResource(group, lib, epLink, episode) {
+  const rt = runtimeFor(group);
+  const w = rt.get(lib.widgetId);
   if (!w) throw new Error('widget 未加载');
   // 两种调用形态：字符串 link（资源站模块）或对象（需要 params 的模块）
   try {
-    const { result } = await callModule(lib, 'loadResource', epLink);
+    const { result } = await callModule(group, lib, 'loadResource', epLink);
     if (Array.isArray(result)) return result;
   } catch (e) { /* 落到对象形态 */ }
-  const { result } = await callModule(lib, 'loadResource', { link: epLink, id: epLink, episode });
+  const { result } = await callModule(group, lib, 'loadResource', { link: epLink, id: epLink, episode });
   return Array.isArray(result) ? result : [];
 }
 
 // ---------- 列表记录 -> Emby 条目 ----------
-function recordFor(lib, item) {
+function recordFor(group, lib, item) {
   const base = lib.baseUrl || '';
   const poster = E.itemPoster(item, base);
   const backdrop = E.itemBackdrop(item, base);
   const record = {
+    group: (group && group.slug) || '',
     moduleKey: lib.key,
     widgetId: lib.widgetId,
     moduleId: lib.moduleId,
@@ -193,13 +261,21 @@ function recordFor(lib, item) {
 }
 
 function embyItemFromRecord(record, item, ctx, detailKnown) {
-  const lib = libraryByKey(record.moduleKey);
-  const meta = moduleMetaOf(record.widgetId, record.moduleId);
-  return E.listItem(record, item, ctx, userDB, meta, detailKnown);
+  const group = recordGroup(record);
+  const meta = moduleMetaOf(group, record.widgetId, record.moduleId);
+  return E.listItem(record, item, ctx, ctx.udb || udbFor(group), meta, detailKnown);
 }
 
-function ctxOf(req, uid) {
-  return { serverId: cfg.serverId, serverUrl: baseUrl(req), uid: uid || 'panel' };
+function ctxOf(req, uid, group, udb) {
+  const g = group || defaultGroup();
+  return {
+    serverId: g.serverId,
+    serverUrl: baseUrl(req) + groupPath(g),
+    uid: uid || 'panel',
+    group: g,
+    groupSlug: g.slug || '',
+    udb: udb || udbFor(g),
+  };
 }
 
 // ---------- 播放探测 ----------
@@ -243,40 +319,55 @@ async function probeHls(url, headers = {}) {
 // ---------- 主路由 ----------
 const server = http.createServer(async (req, res) => {
   const full = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  let p = decodeURIComponent(full.pathname).replace(/\/+$/, '') || '/';
+  const rawPath = decodeURIComponent(full.pathname).replace(/\/+$/, '') || '/';
   const method = req.method;
-  if (p.toLowerCase().startsWith('/emby/')) p = p.slice(5);
-  else if (p.toLowerCase() === '/emby') p = '/';
 
   try {
-    // 面板
-    if (p === '/' || p === '/panel' || p.startsWith('/panel/') || p.startsWith('/api/panel')) {
-      return await panel.handle(req, res, p, full, { cfg, store, runtime, send, readBody, baseUrl, VERSION, updater, refresh: refreshSources });
+    // 面板（全局，只有根路径与 /panel、/api/panel）
+    if (rawPath === '/' || rawPath === '/panel' || rawPath.startsWith('/panel/') || rawPath.startsWith('/api/panel')) {
+      return await panel.handle(req, res, rawPath, full, {
+        cfg, store, send, readBody, baseUrl, VERSION, updater,
+        allGroups, defaultGroup, groupBySlug, groupPath, runtimeFor, reloadRuntime, dropRuntime,
+      });
     }
+
+    // 解析分组前缀：/maka/... 或 /maka/emby/...
+    let group = defaultGroup();
+    let p = rawPath;
+    const firstSeg = rawPath.split('/')[1] || '';
+    if (firstSeg) {
+      const g = allGroups().find((x) => x.slug && x.slug === firstSeg);
+      if (g) { group = g; p = rawPath.slice(firstSeg.length + 1) || '/'; }
+    }
+    if (p.toLowerCase().startsWith('/emby/')) p = p.slice(5);
+    else if (p.toLowerCase() === '/emby') p = '/';
+
+    const publicInfo = () => ({
+      LocalAddress: '', ServerName: group.serverName, Version: '4.8.11.0', ProductName: 'Emby Server',
+      OperatingSystem: 'Linux', Id: group.serverId, FWEmbyVersion: VERSION,
+      StartupWizardCompleted: true,
+    });
+
+    // 分组根路径返回服务器公开信息
+    if (p === '/' || p === '') return send(res, 200, publicInfo());
 
     // 公开端点
     if (p === '/System/Ping') return send(res, 200, 'Emby Server', 'text/plain');
-    if (p === '/System/Info/Public') {
-      return send(res, 200, {
-        LocalAddress: '', ServerName: cfg.serverName, Version: '4.8.11.0', ProductName: 'Emby Server',
-        OperatingSystem: 'Linux', Id: cfg.serverId, FWEmbyVersion: VERSION,
-        StartupWizardCompleted: true,
-      });
-    }
+    if (p === '/System/Info/Public') return send(res, 200, publicInfo());
     if (p === '/Users/Public') {
-      return send(res, 200, (cfg.users || []).map((u) => ({ Name: u.username, Id: u.id, HasPassword: true, HasConfiguredPassword: true })));
+      return send(res, 200, (group.users || []).map((u) => ({ Name: u.username, Id: u.id, HasPassword: true, HasConfiguredPassword: true })));
     }
     if (p === '/Users/AuthenticateByName' && method === 'POST') {
       const body = await readBody(req);
       const username = String(body.Username || body.username || '');
       const pw = String(body.Pw != null ? body.Pw : (body.Password || body.password || ''));
-      const ok = store.verifyUser(username, pw);
+      const ok = store.verifyUser(username, pw, group);
       if (!ok) return send(res, 401, { ErrorMessage: 'Invalid user or password' });
-      const token = store.createSession(ok);
+      const token = store.createSession(ok, group.slug || '');
       const auth = String(req.headers['x-emby-authorization'] || req.headers.authorization || '');
       const pick = (re) => { const m = re.exec(auth); return m ? m[1] : ''; };
       return send(res, 200, {
-        User: { Name: ok.username, Id: ok.id, ServerId: cfg.serverId, HasPassword: true, HasConfiguredPassword: true,
+        User: { Name: ok.username, Id: ok.id, ServerId: group.serverId, HasPassword: true, HasConfiguredPassword: true,
           Policy: { IsAdministrator: false, IsHidden: false, EnableAllFolders: true, EnabledFolders: [], EnableContentDownloading: true } },
         SessionInfo: {
           Id: crypto.randomUUID().replace(/-/g, ''), UserId: ok.id, UserName: ok.username,
@@ -285,58 +376,60 @@ const server = http.createServer(async (req, res) => {
           DeviceId: String(body.DeviceId || pick(/DeviceId="([^"]*)"/) || ''),
           ApplicationVersion: '1.0.0', IsActive: true, SupportsMediaControl: true, SupportsRemoteControl: true,
           NowPlayingItem: null, PlayState: { CanSeek: true, IsPaused: false, IsMuted: false, RepeatMode: 'RepeatNone', PositionTicks: 0 },
-          AdditionalUsers: [], ServerId: cfg.serverId,
+          AdditionalUsers: [], ServerId: group.serverId,
         },
-        AccessToken: token, ServerId: cfg.serverId,
+        AccessToken: token, ServerId: group.serverId,
       });
     }
 
-    // 认证
+    // 认证（会话与分组隔离）
     const token = tokenOf(req, full);
-    const user = store.sessionUser(token);
+    const user = store.sessionUser(token, group.slug || '');
     if (!user) return send(res, 401, { ErrorMessage: 'Unauthorized' });
     const uid = user.id;
-    const ctx = ctxOf(req, uid);
+    const udb = udbFor(group);
+    const ctx = ctxOf(req, uid, group, udb);
 
     if (p === '/System/Info') {
       return send(res, 200, {
-        ServerName: cfg.serverName, Version: '4.8.11.0', Id: cfg.serverId,
+        ServerName: group.serverName, Version: '4.8.11.0', Id: group.serverId,
         OperatingSystem: 'Linux', SystemUpdateLevel: 'Release', HasPendingRestart: false,
         OperatingSystemDisplayName: 'Linux', IsShuttingDown: false, SupportsLibraryMonitor: false,
         WebSocketPortNumber: 0, CompletedInstallation: true, CanSelfRestart: false, CanSelfUpdate: false,
         LibraryScanRunning: false, CachePath: '', ItemsByNamePath: '', MetadataPath: '',
-        TranscodingTempPath: '', HasUpdateAvailable: false, IsXboxSandbox: false, SystemId: cfg.serverId,
+        TranscodingTempPath: '', HasUpdateAvailable: false, IsXboxSandbox: false, SystemId: group.serverId,
         FWEmbyVersion: VERSION,
       });
     }
     if (p === '/System/Configuration' || p === '/Branding/Configuration') return send(res, 200, { LoginDisclaimer: '', CustomCss: '' });
-    if (p === '/Users') return send(res, 200, (cfg.users || []).map((u) => ({ Name: u.username, Id: u.id, ServerId: cfg.serverId, HasPassword: true })));
+    if (p === '/Users') return send(res, 200, (group.users || []).map((u) => ({ Name: u.username, Id: u.id, ServerId: group.serverId, HasPassword: true })));
     if (/^\/Users\/[^/]+$/.test(p)) {
-      const u = (cfg.users || []).find((x) => x.id === p.split('/')[2]) || user;
-      return send(res, 200, { Name: u.username, Id: u.id, ServerId: cfg.serverId, HasPassword: true,
+      const u = (group.users || []).find((x) => x.id === p.split('/')[2]) || user;
+      return send(res, 200, { Name: u.username, Id: u.id, ServerId: group.serverId, HasPassword: true,
         Policy: { IsAdministrator: false, EnableAllFolders: true, EnabledFolders: [], EnableContentDownloading: true } });
     }
 
     // 视图（虚拟库）
     if (/^\/Users\/[^/]+\/Views$/.test(p) || p === '/Library/MediaFolders') {
-      const libs = enabledLibraries();
-      return send(res, 200, queryResult(libs.map((l) => E.viewItem(l, ctx, userDB)), libs.length, 0));
+      const libs = enabledLibraries(group);
+      return send(res, 200, queryResult(libs.map((l) => E.viewItem(l, ctx, udb)), libs.length, 0));
     }
     if (p === '/Library/VirtualFolders') {
-      return send(res, 200, enabledLibraries().map((l) => ({ Name: l.name, Locations: [], CollectionType: l.collection || 'movies', LibraryOptions: {} })));
+      return send(res, 200, enabledLibraries(group).map((l) => ({ Name: l.name, Locations: [], CollectionType: l.collection || 'movies', LibraryOptions: {} })));
     }
 
     // Latest / Resume / NextUp
     if (/^\/Users\/[^/]+\/Items\/Latest$/.test(p)) {
       const parentId = full.searchParams.get('ParentId') || '';
       const limit = Math.min(50, Number(full.searchParams.get('Limit') || 16));
-      const libs = parentId ? [libraryFromViewId(parentId)].filter(Boolean) : enabledLibraries();
+      const parentLib = parentId ? libraryFromViewId(parentId) : null;
+      const libs = parentId ? (parentLib && groupOfLib(parentLib) === group ? [parentLib] : []) : enabledLibraries(group);
       const out = [];
       for (const lib of libs) {
         try {
-          const items = await loadList(lib, 1);
+          const items = await loadList(group, lib, 1);
           out.push(...items.slice(0, limit).map((it) => {
-            const rec = recordFor(lib, it);
+            const rec = recordFor(group, lib, it);
             return embyItemFromRecord(rec, it, ctx, false);
           }));
         } catch {}
@@ -360,11 +453,11 @@ const server = http.createServer(async (req, res) => {
       const term = full.searchParams.get('SearchTerm') || '';
       if (!term) return send(res, 200, { SearchHints: [], TotalRecordCount: 0 });
       const hints = [];
-      for (const lib of enabledLibraries()) {
+      for (const lib of enabledLibraries(group)) {
         try {
-          const items = await searchModule(lib, term, 1);
+          const items = await searchModule(group, lib, term, 1);
           for (const it of items.slice(0, 20)) {
-            const rec = recordFor(lib, it);
+            const rec = recordFor(group, lib, it);
             const item = embyItemFromRecord(rec, it, ctx, false);
             hints.push({
               ItemId: rec.id, Id: rec.id, Name: item.Name, Type: item.Type, MediaType: 'Video',
@@ -406,17 +499,17 @@ const server = http.createServer(async (req, res) => {
     // 季 / 集
     if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(p))) {
       const rec = store.getItem(m[1]);
-      if (!rec) return send(res, 200, queryResult([], 0, 0));
+      if (!rec || !recordInGroup(rec, group)) return send(res, 200, queryResult([], 0, 0));
       const lib = libraryByKey(rec.moduleKey);
-      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
-      return send(res, 200, queryResult([E.seasonItem(rec, detail, ctx, userDB)], 1, 0));
+      const detail = rec.detail || (lib && groupOfLib(lib) === group ? await loadDetail(group, lib, rec.link) : {});
+      return send(res, 200, queryResult([E.seasonItem(rec, detail, ctx, udb)], 1, 0));
     }
     if ((m = /^\/Shows\/([^/]+)\/Episodes$/.exec(p))) {
       const rec = store.getItem(m[1]);
-      if (!rec) return send(res, 200, queryResult([], 0, 0));
+      if (!rec || !recordInGroup(rec, group)) return send(res, 200, queryResult([], 0, 0));
       const lib = libraryByKey(rec.moduleKey);
-      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
-      const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
+      const detail = rec.detail || (lib && groupOfLib(lib) === group ? await loadDetail(group, lib, rec.link) : {});
+      const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, udb, true));
       const start = Number(full.searchParams.get('StartIndex') || 0);
       const limit = Number(full.searchParams.get('Limit') || eps.length);
       return send(res, 200, queryResult(eps.slice(start, start + limit), eps.length, start));
@@ -425,16 +518,11 @@ const server = http.createServer(async (req, res) => {
     // 图片
     if ((m = /^\/Items\/([^/]+)\/Images(?:\/([^/]+))?(?:\/\d+)?$/.exec(p))) {
       const rec = store.getItem(m[1]);
-      if (!rec) return send(res, 404, null);
+      if (!rec || !recordInGroup(rec, group)) return send(res, 404, null);
       const kind = m[2] || 'Primary';
       let url = kind === 'Backdrop' ? (rec.meta && rec.meta.backdropUrl) : (rec.meta && rec.meta.posterUrl);
       if (!url) url = kind === 'Backdrop' ? (rec.meta && rec.meta.posterUrl) : (rec.meta && rec.meta.backdropUrl);
-      if (!url) {
-        // 可能是 view
-        const lib = libraryFromViewId(m[1]);
-        if (lib) return send(res, 404, null);
-        return send(res, 404, null);
-      }
+      if (!url) return send(res, 404, null);
       try {
         const img = await E.fetchImage(url, rec.imageHeaders || {});
         res.writeHead(200, {
@@ -451,9 +539,9 @@ const server = http.createServer(async (req, res) => {
     if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
       if (method === 'POST') await readBody(req);
       const rec = store.getItem(m[1]);
-      if (!rec) return send(res, 404, { ErrorMessage: 'item not found' });
+      if (!rec || !recordInGroup(rec, group)) return send(res, 404, { ErrorMessage: 'item not found' });
       const lib = libraryByKey(rec.moduleKey);
-      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
+      const detail = rec.detail || (lib && groupOfLib(lib) === group ? await loadDetail(group, lib, rec.link) : {});
       let epLink = rec.link; let epNumber = 1;
       if (rec.kind === 'ep' && Array.isArray(detail.episodeItems)) {
         const ep = detail.episodeItems[rec.index || 0];
@@ -462,14 +550,14 @@ const server = http.createServer(async (req, res) => {
         const ep = detail.episodeItems[0];
         epLink = ep.link || ep.id; epNumber = ep.episode || 1;
       }
-      const streams = await loadResource(lib, epLink, epNumber);
+      const streams = lib ? await loadResource(group, lib, epLink, epNumber) : [];
       if (!streams.length) return send(res, 200, { MediaSources: [], PlaySessionId: crypto.randomUUID().replace(/-/g, '') });
       const probes = await Promise.all(streams.map((s) => probeHls(s.url, s.customHeaders || s.headers || {}).catch(() => null)));
       const probedDuration = probes.find((x) => x && x.duration);
       if (probedDuration) {
-        const d = { ...(userDB.get(uid + '|' + m[1]) || {}) };
+        const d = { ...(udb.get(uid + '|' + m[1]) || {}) };
         d.RunTimeTicks = Math.round(probedDuration.duration * E.TICKS);
-        userDB.set(uid + '|' + m[1], d);
+        udb.set(uid + '|' + m[1], d);
         persistUserData();
       }
       const sources = streams.map((s, i) => E.mediaSourceFor(m[1], s, probes[i], ctx));
@@ -482,9 +570,9 @@ const server = http.createServer(async (req, res) => {
     // 播放重定向（带防盗链头，服务端 302）
     if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(p))) {
       const rec = store.getItem(m[1]);
-      if (!rec) return send(res, 404, { ErrorMessage: 'item not found' });
+      if (!rec || !recordInGroup(rec, group)) return send(res, 404, { ErrorMessage: 'item not found' });
       const lib = libraryByKey(rec.moduleKey);
-      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
+      const detail = rec.detail || (lib && groupOfLib(lib) === group ? await loadDetail(group, lib, rec.link) : {});
       let epLink = rec.link; let epNumber = 1;
       if (rec.kind === 'ep' && Array.isArray(detail.episodeItems)) {
         const ep = detail.episodeItems[rec.index || 0];
@@ -492,7 +580,7 @@ const server = http.createServer(async (req, res) => {
       } else if (Array.isArray(detail.episodeItems) && detail.episodeItems[0]) {
         const ep = detail.episodeItems[0]; epLink = ep.link || ep.id; epNumber = ep.episode || 1;
       }
-      const streams = await loadResource(lib, epLink, epNumber);
+      const streams = lib ? await loadResource(group, lib, epLink, epNumber) : [];
       if (!streams.length) return send(res, 404, { ErrorMessage: 'no stream' });
       const idx = Number((/-src-(\d+)$/.exec(full.searchParams.get('MediaSourceId') || '') || [])[1] || 0);
       const target = (streams[idx] || streams[0]).url;
@@ -506,7 +594,7 @@ const server = http.createServer(async (req, res) => {
       try { body = await readBody(req); } catch {}
       const id = body.ItemId || body.Itemid;
       if (id) {
-        const d = { ...(userDB.get(uid + '|' + id) || {}) };
+        const d = { ...(udb.get(uid + '|' + id) || {}) };
         const now = new Date().toISOString();
         if (body.PositionTicks != null) d.PlaybackPositionTicks = Number(body.PositionTicks) || 0;
         d.LastActivityDate = Date.now();
@@ -522,11 +610,11 @@ const server = http.createServer(async (req, res) => {
           } else if (pos > 0) {
             d.Played = false;
           }
-        } else if (!p.endsWith('/Stopped')) {
+        } else {
           d.LastPlayedDate = now;
           if (body.PlayState && body.PlayState.Played === true) { d.Played = true; d.PlaybackPositionTicks = 0; }
         }
-        userDB.set(uid + '|' + id, d);
+        udb.set(uid + '|' + id, d);
         persistUserData();
       }
       return send(res, 204, null);
@@ -534,38 +622,38 @@ const server = http.createServer(async (req, res) => {
 
     // UserData
     if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)\/UserData$/.exec(p))) {
-      if (method === 'GET') return send(res, 200, E.userData(m[1], uid, userDB));
+      if (method === 'GET') return send(res, 200, E.userData(m[1], uid, udb));
       const body = await readBody(req);
-      const d = { ...(userDB.get(uid + '|' + m[1]) || {}), ...body };
+      const d = { ...(udb.get(uid + '|' + m[1]) || {}), ...body };
       if (body.Played === true) { d.PlaybackPositionTicks = 0; d.PlayCount = Math.max(1, d.PlayCount || 1); d.LastPlayedDate = new Date().toISOString(); }
       d.LastActivityDate = Date.now();
-      userDB.set(uid + '|' + m[1], d);
+      udb.set(uid + '|' + m[1], d);
       persistUserData();
-      return send(res, 200, E.userData(m[1], uid, userDB));
+      return send(res, 200, E.userData(m[1], uid, udb));
     }
     if ((m = /^\/Users\/[^/]+\/(FavoriteItems|PlayedItems)\/([^/]+)$/.exec(p))) {
       const id = m[2];
-      const d = { ...(userDB.get(uid + '|' + id) || {}) };
+      const d = { ...(udb.get(uid + '|' + id) || {}) };
       if (m[1] === 'FavoriteItems') { d.IsFavorite = method !== 'DELETE'; if (d.IsFavorite) d.FavoriteAt = Date.now(); }
       else if (method === 'DELETE') { d.Played = false; d.PlaybackPositionTicks = 0; }
       else { d.Played = true; d.PlaybackPositionTicks = 0; d.PlayCount = (d.PlayCount || 0) + 1; d.LastPlayedDate = new Date().toISOString(); }
       d.LastActivityDate = Date.now();
-      userDB.set(uid + '|' + id, d);
+      udb.set(uid + '|' + id, d);
       persistUserData();
-      return send(res, 200, E.userData(id, uid, userDB));
+      return send(res, 200, E.userData(id, uid, udb));
     }
 
     if (p === '/Sessions') return send(res, 200, []);
     if (p === '/Devices' || p === '/Devices/Options') return send(res, 200, { Items: [], TotalRecordCount: 0 });
     if (p === '/Genres' || /^\/Users\/[^/]+\/Genres$/.test(p)) {
       const tags = new Set();
-      for (const lib of enabledLibraries()) {
+      for (const lib of enabledLibraries(group)) {
         try {
-          for (const it of await loadList(lib, 1)) E.genresOf(it).forEach((g) => tags.add(g));
+          for (const it of await loadList(group, lib, 1)) E.genresOf(it).forEach((g) => tags.add(g));
         } catch {}
       }
       return send(res, 200, queryResult([...tags].map((t) => ({
-        Name: t, ServerId: cfg.serverId, Id: 'genre-' + E.hashTag(t).slice(0, 10),
+        Name: t, ServerId: group.serverId, Id: 'genre-' + E.hashTag(t).slice(0, 10),
         Type: 'Genre', IsFolder: true, ImageTags: {}, BackdropImageTags: [],
       })), tags.size, 0));
     }
@@ -580,13 +668,16 @@ const server = http.createServer(async (req, res) => {
     if (!p.startsWith('/api/panel')) console.log('[emby] unhandled', method, p);
     return send(res, 404, { ErrorMessage: 'Not found: ' + p });
   } catch (e) {
-    console.error('[emby]', method, p, e.message);
+    console.error('[emby]', method, rawPath, e.message);
+    if (res.headersSent) { try { res.end(); } catch {} return; }
     return send(res, e.status || 500, { ErrorMessage: e.message });
   }
 });
 
 // ---------- 列表处理 ----------
 async function handleItems(url, ctx, uid) {
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
   const sp = url.searchParams;
   const start = Math.max(0, Number(sp.get('StartIndex') || 0));
   const limit = Math.min(200, Math.max(1, Number(sp.get('Limit') || 50)));
@@ -612,40 +703,41 @@ async function handleItems(url, ctx, uid) {
 
   // 季 -> 集
   const seasonRec = store.getItem(parentId);
+  if (seasonRec && !recordInGroup(seasonRec, group)) return queryResult([], 0, start);
   if (seasonRec && seasonRec.kind === 'season') {
     const lib = libraryByKey(seasonRec.moduleKey);
-    const detail = lib ? await loadDetail(lib, seasonRec.link) : {};
-    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, true));
+    const detail = seasonRec.detail || (lib && groupOfLib(lib) === group ? await loadDetail(group, lib, seasonRec.link) : {});
+    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, udb, true));
     return queryResult(eps.slice(start, start + limit), eps.length, start);
   }
   // 剧集（Series）父级 -> 季
   if (seasonRec && seasonRec.kind === 'item') {
     const lib = libraryByKey(seasonRec.moduleKey);
-    const detail = lib ? await loadDetail(lib, seasonRec.link) : {};
+    const detail = seasonRec.detail || (lib && groupOfLib(lib) === group ? await loadDetail(group, lib, seasonRec.link) : {});
     const eps = E.flattenEpisodeList(detail);
     if (types.includes('Episode')) {
-      const list = eps.map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, true));
+      const list = eps.map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, udb, true));
       return queryResult(list.slice(start, start + limit), list.length, start);
     }
-    if (eps.length) return queryResult([E.seasonItem(seasonRec, detail, ctx, userDB)], 1, start);
+    if (eps.length) return queryResult([E.seasonItem(seasonRec, detail, ctx, udb)], 1, start);
   }
 
   // 库 -> 条目
-  const lib = libraryFromViewId(parentId);
-  const libs = lib ? [lib] : enabledLibraries();
+  const lib = parentId ? libraryFromViewId(parentId) : null;
+  const libs = parentId ? (lib && groupOfLib(lib) === group ? [lib] : []) : enabledLibraries(group);
   if (!libs.length) return queryResult([], 0, start);
 
   const out = [];
   for (const l of libs) {
     let items = [];
     try {
-      items = search ? await searchModule(l, search, 1) : await loadList(l, Math.floor(start / limit) + 1);
+      items = search ? await searchModule(group, l, search, 1) : await loadList(group, l, Math.floor(start / limit) + 1);
     } catch (e) {
       console.error('[list]', l.key, e.message);
       continue;
     }
     for (const it of items) {
-      const rec = recordFor(l, it);
+      const rec = recordFor(group, l, it);
       out.push(embyItemFromRecord(rec, it, ctx, false));
     }
   }
@@ -657,14 +749,18 @@ async function handleItems(url, ctx, uid) {
   return queryResult(filtered.slice(start, start + limit), filtered.length, start);
 }
 
-// 收藏列表：只返回当前用户 UserData.IsFavorite=true 的条目（初始为空）
+// 收藏列表：只返回当前分组当前用户 UserData.IsFavorite=true 的条目
 async function favoritesFor(ctx, uid, start, limit) {
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
   const ids = [];
   for (const f of store.listFiles()) {
     if (!f.endsWith('.json')) continue;
     const id = f.slice(0, -5);
     if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
-    const d = userDB.get(uid + '|' + id);
+    const rec = store.getItem(id);
+    if (!recordInGroup(rec, group)) continue;
+    const d = udb.get(uid + '|' + id);
     if (d && d.IsFavorite) ids.push({ id, at: d.FavoriteAt || d.LastPlayedDate || 0 });
   }
   ids.sort((a, b) => Number(b.at) - Number(a.at));
@@ -675,14 +771,18 @@ async function favoritesFor(ctx, uid, start, limit) {
   return queryResult(items.slice(start, start + limit), items.length, start);
 }
 
-// 继续观看：读取用户 UserData 里有播放进度且未看完的条目
+// 继续观看：读取当前分组用户 UserData 里有播放进度且未看完的条目
 async function resumeFor(ctx, uid, start, limit) {
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
   const rows = [];
   for (const f of store.listFiles()) {
     if (!f.endsWith('.json')) continue;
     const id = f.slice(0, -5);
     if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
-    const d = userDB.get(uid + '|' + id);
+    const rec = store.getItem(id);
+    if (!rec || rec.kind === 'season' || !recordInGroup(rec, group)) continue;
+    const d = udb.get(uid + '|' + id);
     if (!d || d.Played || !(Number(d.PlaybackPositionTicks) > 0)) continue;
     rows.push({ id, at: Number(d.LastActivityDate || 0) || Date.parse(d.LastPlayedDate || 0) || 0 });
   }
@@ -690,8 +790,6 @@ async function resumeFor(ctx, uid, start, limit) {
   const items = [];
   for (const { id } of rows.slice(0, 200)) {
     try {
-      const rec = store.getItem(id);
-      if (!rec || rec.kind === 'season') continue;
       const it = await itemById(id, ctx, uid);
       if (it) items.push(it);
     } catch {}
@@ -699,14 +797,18 @@ async function resumeFor(ctx, uid, start, limit) {
   return queryResult(items.slice(start, start + limit), items.length, start);
 }
 
-// 已看记录：返回当前用户标记为已看完的条目
+// 已看记录：返回当前分组当前用户标记为已看完的条目
 async function playedFor(ctx, uid, start, limit, types) {
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
   const rows = [];
   for (const f of store.listFiles()) {
     if (!f.endsWith('.json')) continue;
     const id = f.slice(0, -5);
     if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
-    const d = userDB.get(uid + '|' + id);
+    const rec = store.getItem(id);
+    if (!rec || rec.kind === 'season' || !recordInGroup(rec, group)) continue;
+    const d = udb.get(uid + '|' + id);
     if (!d || !d.Played) continue;
     rows.push({ id, at: Date.parse(d.LastPlayedDate || '') || Number(d.LastActivityDate || 0) || 0 });
   }
@@ -714,8 +816,6 @@ async function playedFor(ctx, uid, start, limit, types) {
   const items = [];
   for (const { id } of rows.slice(0, 300)) {
     try {
-      const rec = store.getItem(id);
-      if (!rec || rec.kind === 'season') continue;
       const it = await itemById(id, ctx, uid);
       if (!it) continue;
       if (types && types.length && !types.includes(it.Type)) continue;
@@ -727,15 +827,17 @@ async function playedFor(ctx, uid, start, limit, types) {
 
 // 下一集：根据已看完的分集，返回同剧下一个未看分集
 async function nextUpFor(ctx, uid, start, limit) {
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
   const latest = new Map(); // moduleKey|link -> { index, at, rec }
   for (const f of store.listFiles()) {
     if (!f.endsWith('.json')) continue;
     const id = f.slice(0, -5);
     if (!/^fw[0-9a-f]{24}$/.test(id)) continue;
-    const d = userDB.get(uid + '|' + id);
+    const d = udb.get(uid + '|' + id);
     if (!d || !d.Played) continue;
     const rec = store.getItem(id);
-    if (!rec || rec.kind !== 'ep') continue;
+    if (!rec || rec.kind !== 'ep' || !recordInGroup(rec, group)) continue;
     const key = rec.moduleKey + '|' + rec.link;
     const idx = Number(rec.index || 0);
     const at = Number(d.LastPlayedDate ? Date.parse(d.LastPlayedDate) : 0) || Number(d.LastActivityDate || 0);
@@ -747,38 +849,40 @@ async function nextUpFor(ctx, uid, start, limit) {
   for (const { idx, rec } of rows.slice(0, 100)) {
     try {
       const lib = libraryByKey(rec.moduleKey);
-      if (!lib) continue;
-      const detail = await loadDetail(lib, rec.link);
+      if (!lib || groupOfLib(lib) !== group) continue;
+      const detail = await loadDetail(group, lib, rec.link);
       const eps = E.flattenEpisodeList(detail);
-      const next = eps.find((x) => x.index > idx && !(userDB.get(uid + '|' + store.putItem({ ...rec, kind: 'ep', index: x.index })) || {}).Played);
+      const next = eps.find((x) => x.index > idx && !(udb.get(uid + '|' + store.putItem({ ...rec, kind: 'ep', index: x.index })) || {}).Played);
       if (!next) continue;
       const seriesId = store.putItem({ ...rec, kind: 'item', index: undefined });
       const srec = store.getItem(seriesId) || { ...rec, id: seriesId, kind: 'item' };
-      items.push(E.episodeItem(srec, detail, next.ep, next.index, ctx, userDB, true));
+      items.push(E.episodeItem(srec, detail, next.ep, next.index, ctx, udb, true));
     } catch {}
   }
   return queryResult(items.slice(start, start + limit), items.length, start);
 }
 
 async function childrenFor(id, ctx, uid, start, limit, types) {
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
   const lib = libraryFromViewId(id);
-  if (lib) return handleItems(new URL('http://x/Items?ParentId=' + encodeURIComponent(id) + '&StartIndex=' + start + '&Limit=' + limit), ctx, uid);
+  if (lib && groupOfLib(lib) === group) return handleItems(new URL('http://x/Items?ParentId=' + encodeURIComponent(id) + '&StartIndex=' + start + '&Limit=' + limit), ctx, uid);
   const rec = store.getItem(id);
-  if (!rec) return queryResult([], 0, 0);
+  if (!rec || !recordInGroup(rec, group)) return queryResult([], 0, 0);
   const libDef = libraryByKey(rec.moduleKey);
-  const detail = rec.detail || (libDef ? await loadDetail(libDef, rec.link) : {});
+  const detail = rec.detail || (libDef && groupOfLib(libDef) === group ? await loadDetail(group, libDef, rec.link) : {});
   if (rec.kind === 'season') {
-    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
+    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, udb, true));
     return queryResult(eps.slice(start, start + limit), eps.length, start);
   }
   if (rec.kind === 'item') {
     const eps = E.flattenEpisodeList(detail);
     if (eps.length) {
       if (types && types.includes('Episode')) {
-        const list = eps.map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, true));
+        const list = eps.map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, udb, true));
         return queryResult(list.slice(start, start + limit), list.length, start);
       }
-      return queryResult([E.seasonItem(rec, detail, ctx, userDB)], 1, 0);
+      return queryResult([E.seasonItem(rec, detail, ctx, udb)], 1, 0);
     }
   }
   return queryResult([], 0, 0);
@@ -786,29 +890,35 @@ async function childrenFor(id, ctx, uid, start, limit, types) {
 
 async function itemById(id, ctx, uid) {
   if (!id) throw Object.assign(new Error('missing id'), { status: 400 });
+  const group = ctx.group || defaultGroup();
+  const udb = ctx.udb || udbFor(group);
 
   // 视图
   const lib = libraryFromViewId(id);
-  if (lib) return E.viewItem(lib, ctx, userDB);
+  if (lib) {
+    if (groupOfLib(lib) !== group) throw Object.assign(new Error('item not found: ' + id), { status: 404 });
+    return E.viewItem(lib, ctx, udb);
+  }
 
   const rec = store.getItem(id);
-  if (!rec) throw Object.assign(new Error('item not found: ' + id), { status: 404 });
+  if (!rec || !recordInGroup(rec, group)) throw Object.assign(new Error('item not found: ' + id), { status: 404 });
   const libDef = libraryByKey(rec.moduleKey);
-  const detail = rec.detail || (libDef ? await loadDetail(libDef, rec.link) : {});
-  if (!rec.detail && libDef) {
+  const groupLib = libDef && groupOfLib(libDef) === group ? libDef : null;
+  const detail = rec.detail || (groupLib ? await loadDetail(group, groupLib, rec.link) : {});
+  if (!rec.detail && groupLib) {
     rec.detail = detail;
     store.putItem(rec);
   }
 
-  if (rec.kind === 'season') return E.seasonItem(rec, detail, ctx, userDB);
+  if (rec.kind === 'season') return E.seasonItem(rec, detail, ctx, udb);
   if (rec.kind === 'ep') {
     const ep = (detail.episodeItems || [])[rec.index || 0] || { title: rec.meta && rec.meta.title };
-    return E.episodeItem(rec, detail, ep, rec.index || 0, ctx, userDB, true);
+    return E.episodeItem(rec, detail, ep, rec.index || 0, ctx, udb, true);
   }
 
   // 详情
   const merged = { ...(rec.meta || {}), ...(detail || {}) };
-  const meta = moduleMetaOf(rec.widgetId, rec.moduleId);
+  const meta = moduleMetaOf(group, rec.widgetId, rec.moduleId);
   const movie = E.isMovieItem(merged || {}, meta);
   const base = rec.baseUrl || '';
   const fields = E.baseFields(merged, base, ctx);
@@ -819,15 +929,13 @@ async function itemById(id, ctx, uid) {
     MediaType: 'Video',
     IsFolder: !movie,
     ParentId: store.viewId(rec.moduleKey),
-    UserData: E.userData(rec.id, ctx.uid || uid, userDB),
+    UserData: E.userData(rec.id, ctx.uid || uid, udb),
   };
   const eps = Array.isArray(detail.episodeItems) ? detail.episodeItems : [];
   if (!movie && eps.length) {
     item.ChildCount = eps.length;
     item.RecursiveItemCount = eps.length;
     item.Status = 'Continuing';
-    // 有些客户端详情页直接读 MediaSources/Path，这里补第一条
-    const ep0 = eps[0];
     const epId = store.putItem({ ...rec, kind: 'ep', index: 0 });
     item.Path = `${ctx.serverUrl}/emby/Videos/${epId}/stream?static=true`;
     item.Container = 'm3u8';
@@ -843,13 +951,9 @@ async function itemById(id, ctx, uid) {
 
 // ---------- 源刷新 ----------
 function refreshSources() {
-  for (const s of cfg.sources || []) {
-    if (s.enabled === false) continue;
-    try {
-      if (!runtime.get(s.widgetId)) runtime.loadFile(path.join(__dirname, '..', 'widgets', s.file));
-    } catch (e) {
-      console.error('[source]', s.file, e.message);
-    }
+  runtimes.clear();
+  for (const g of allGroups()) {
+    try { runtimeFor(g); } catch (e) { console.error('[source]', g.slug || '(default)', e.message); }
   }
 }
 
@@ -860,7 +964,9 @@ server.listen(PORT, HOST, () => {
   try { updater.onServerReady({ dataDir: store.DATA, currentVersion: VERSION }); } catch {}
   console.log(`FWEmby listening on http://${HOST}:${PORT}  (Emby base: http://<ip>:${PORT}/emby)`);
   console.log(`panel password: ${cfg.panelPassword}`);
-  console.log(`libraries: ${enabledLibraries().length}, users: ${(cfg.users || []).length}, sources: ${(cfg.sources || []).length}`);
+  for (const g of allGroups()) {
+    console.log(`group ${g.slug ? '/' + g.slug : '/'} (${g.name}): libraries=${enabledLibraries(g).length}, users=${(g.users || []).length}, sources=${(g.sources || []).length}`);
+  }
 });
 
 process.on('uncaughtException', (e) => console.error('[uncaught]', e));
