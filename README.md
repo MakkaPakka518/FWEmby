@@ -14,10 +14,62 @@
 | 结构 | 同步入库、TMDB 聚合、增量对账 | 实时查（带 TTL 缓存），无库同步 |
 | 播放 | 同（PlaybackInfo + 302） | 同（PlaybackInfo + 302，带防盗链头） |
 
+## 一键安装（VPS，推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FWEmby/main/install.sh | bash
+```
+
+脚本会锁定到带 `SHA256SUMS` 的发布 tag，校验后安装到 `/opt/fwemby`，缺 Node 时自动装 Node 24；
+交互询问两件事：**开放端口**（默认 8096）、**面板管理密码**（面板登录用，不是 Emby 账号密码）。
+
+- 非交互：`FWEMBY_PORT=8096 FWEMBY_PANEL_PASSWORD=xxx bash install.sh`
+- 只看计划：`bash install.sh --dry-run`
+- 指定版本：`FWEMBY_VERSION=1.0.2 bash install.sh`
+
+装完打开 `http://IP:端口/panel`：
+
+1. 面板密码登录
+2. 「添加 Forward 模块」贴模块 JS 地址或源码（资源站模块，含 `loadList`/`loadDetail`/`loadResource`）
+3. 「库映射」里确认模块已登记为 Emby 库，点「预览」实测能出数据
+4. 「Emby 账号」创建播放器用的账号（默认 `admin/admin`，先改）
+5. 播放器添加服务器 `http://IP:端口`，用该账号登录
+
+## 在线更新（面板一键）
+
+「版本与在线更新」卡片：
+
+- **检查更新**：读仓库 `main` 的 VERSION 与最新 commit，显示更新日志。
+- **立即更新**：启动独立于 Web 进程的 helper：
+  下载 tarball → 校验 VERSION 与包结构 → 备份当前版本到 `data/update-backups/` →
+  替换 `src/` `lib/` 与程序文件（保留 `data/` `widgets/`）→ 重启（systemd 或 nohup）→
+  轮询 `/System/Info/Public` 直到 `FWEmbyVersion` 等于目标版本 →
+  失败自动回滚并重新拉起旧版。
+- 进度持久化在 `data/update-state.json`，关页面/锁屏不影响；重开面板自动恢复进度条与日志。
+- 保留最近 3 份备份。
+
+## Docker
+
+```bash
+FWEMBY_PANEL_PASSWORD='强密码' docker compose up -d --build
+```
+
+容器内 entrypoint 会循环拉起 node，面板更新替换文件后能自动生效；
+但重建容器会回到镜像版本，长期使用建议 `--build` 或在镜像外挂载 `src/`。
+
+## 反向代理（公网必做）
+
+```caddy
+fwemby.example.com {
+  reverse_proxy 127.0.0.1:8096
+}
+```
+
+面板与 Emby 共用端口，默认明文 HTTP；公网请务必套 HTTPS。
 ## 启动
 
 ```bash
-cd fwemby
+cd fwemby   # 或 /opt/fwemby
 node src/init.js                 # 首次：扫描 widgets/、生成 sources/libraries、建 admin/admin
 node src/server.js --port 8096
 ```

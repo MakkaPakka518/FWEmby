@@ -3,3 +3,4 @@ widgets/*.js
 !widgets/.gitkeep
 node_modules/
 *.log
+push-repo.sh
