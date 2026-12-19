@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const DATA = path.join(__dirname, '..', '..', 'data');
+const DATA = process.env.FWEMBY_DATA || path.join(__dirname, '..', 'data');
 const STORAGE_DIR = path.join(DATA, 'storage');
 const CACHE_FILE = path.join(DATA, 'cache.json');
 
