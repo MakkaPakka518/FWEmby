@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.3
+- 修复检查更新时 commit 解析（git smart HTTP refs 顺序）
+- 重新生成 SHA256SUMS 并锁定发布 tag
+
 ## 1.0.2
 - 面板在线更新：检查 main 提交 → 独立 helper 下载/校验/备份/替换/重启/健康检查/自动回滚
 - install.sh 一键安装（systemd 低权限用户、SHA256 校验、升级保留 data/ 与 widgets/）
