@@ -388,7 +388,7 @@ pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10
  <div class="hint" style="margin-top:8px">更新在后台独立助手进程里执行：下载 → 校验 → 备份 → 替换 → 重启 → 健康检查，失败自动回滚。点击后可以离开或关闭页面，回来打开面板会自动显示进度。</div></div>
 </div>
 
-<div class="card"><h2>添加 Forward 模块</h2>
+<div class="card" id="addmodule"><h2>添加 Forward 模块</h2>
 <div class="hint" style="margin-bottom:8px">当前添加到分组：<b id="curgroup"></b></div>
 <div class="row"><input id="srcUrl" placeholder="模块 JS 地址 https://..." style="flex:1">
 <button onclick="addSourceUrl()">从 URL 添加</button></div>
@@ -443,7 +443,8 @@ async function boot(){
   (g.slug?'<button class="danger" onclick="delGroup(\\''+esc(g.slug)+'\\')">删除</button>':'')+'</div></div>').join('');
  $('#conn').innerHTML='<div class="mono">分组：'+esc(cg.name)+'（路径 '+esc(cg.path)+'）</div>'+
   '<div class="mono" style="margin-top:4px">服务器地址（Emby）：'+esc(cg.embyUrl)+'</div>'+
-  '<div class="hint" style="margin-top:6px">播放器里选「Emby / 媒体服务器」，填上面地址，用下方该分组的账号登录。版本 '+esc(S.version)+'</div>';
+  '<div class="hint" style="margin-top:6px">播放器里选「Emby / 媒体服务器」，填上面地址，用下方该分组的账号登录。版本 '+esc(S.version)+'</div>'+
+  (!(cg.widgets||[]).length?'<div class="hint" style="margin-top:8px;color:var(--red)">当前分组还没有添加模块，播放器会显示「没有内容」。请先在下方「添加 Forward 模块」为这个分组添加模块。</div>':'');
  $('#curgroup').textContent=cg.name+'（'+cg.path+'）';
  $('#widgets').innerHTML=(cg.widgets||[]).map(w=>'<div style="margin-bottom:8px"><b>'+esc(w.title)+'</b> <span class="tag">'+esc(w.metaId||w.id)+'</span> <span class="tag">v'+esc(w.version)+'</span>'+
   '<div class="mono" style="margin-top:4px">'+ (w.modules||[]).map(m=>esc(m.id)+(m.type?' ('+esc(m.type)+')':'')).join('、') +'</div></div>').join('')||'<div class="hint">当前分组还没有模块，先在上面添加</div>';
@@ -464,7 +465,7 @@ async function boot(){
 }
 async function switchGroup(slug){G=slug;localStorage.setItem('fw_group',G);await boot()}
 async function renameGroup(slug){const g=(S.groups||[]).find(x=>x.slug===slug);const v=prompt('修改分组名称（例如：瓜子）',g?g.name:'');if(v===null)return;try{await api('/api/panel/groups/update',{body:{slug,name:v}});await boot()}catch(e){alert(e.message)}}
-async function addGroup(){try{const r=await api('/api/panel/groups',{body:{name:$('#gname').value,slug:$('#gslug').value}});$('#gname').value='';$('#gslug').value='';G=r.group.slug;localStorage.setItem('fw_group',G);$('#gmsg').textContent='已创建分组 /'+r.group.slug;await boot()}catch(e){$('#gmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function addGroup(){try{const r=await api('/api/panel/groups',{body:{name:$('#gname').value,slug:$('#gslug').value}});$('#gname').value='';$('#gslug').value='';G=r.group.slug;localStorage.setItem('fw_group',G);await boot();$('#gmsg').textContent='已创建分组 /'+r.group.slug+'，请继续在下方「添加 Forward 模块」为它添加模块';const el=document.getElementById('addmodule');if(el)el.scrollIntoView({behavior:'smooth',block:'start'})}catch(e){$('#gmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
 async function delGroup(slug){if(!confirm('删除分组 /'+slug+'？该分组的模块/库/账号/观看数据配置将被移除。'))return;try{await api('/api/panel/groups?slug='+encodeURIComponent(slug),{method:'DELETE'});if(G===slug){G='';localStorage.setItem('fw_group','')}await boot()}catch(e){alert(e.message)}}
 async function addSourceUrl(){const u=$('#srcUrl').value.trim();if(!u)return;$('#srcMsg').textContent='下载中…';
  try{const r=await api('/api/panel/sources',{body:{group:G,url:u}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
