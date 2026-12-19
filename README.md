@@ -1,0 +1,106 @@
+# FWEmby
+
+把 **Forward 的模块**（只要资源/列表/详情/播放这几类函数）伪装成一个 **Emby 服务器**，
+这样 Infuse / VidHub / SenPlayer / Rex 这类只认 Emby 协议的播放器，不用装模块也能直接浏览和播放资源站。
+
+零 npm 依赖：内置 cheerio bundle + 自研 widget 沙箱，Node ≥ 18 即可跑。
+
+## 与 FAKEMBY 的关系
+
+| | FAKEMBY | FWEmby（本项目） |
+|---|---|---|
+| 数据源 | 固定 MacCMS 接口（czzy），SQLite 全量同步 | **任意 Forward 模块**，运行时解释执行 |
+| 新增资源站 | 改代码/配置 | 面板里贴一个 `.js` 或 URL |
+| 结构 | 同步入库、TMDB 聚合、增量对账 | 实时查（带 TTL 缓存），无库同步 |
+| 播放 | 同（PlaybackInfo + 302） | 同（PlaybackInfo + 302，带防盗链头） |
+
+## 启动
+
+```bash
+cd fwemby
+node src/init.js                 # 首次：扫描 widgets/、生成 sources/libraries、建 admin/admin
+node src/server.js --port 8096
+```
+
+面板：`http://<ip>:8096/panel`，密码在启动日志 `panel password: xxx`，可用环境变量固定：
+
+```bash
+FWEMBY_PANEL_PASSWORD=你的密码 TMDB_API_KEY=xxx node src/server.js
+```
+
+Docker：
+
+```bash
+docker compose up -d --build
+```
+
+## 播放器里怎么加
+
+| 项 | 值 |
+|---|---|
+| 类型 | Emby / 媒体服务器 |
+| 地址 | `http://<ip>:8096`（带 `/emby` 也可以） |
+| 账号 | 面板 → 「Emby 账号」里创建的（默认 `admin/admin`，**记得改**） |
+
+## 模块要求
+
+面板里添加的 `.js` 必须符合 ForwardWidget 协议，本项目只用这几类：
+
+| 用途 | 需要的函数 |
+|---|---|
+| 片库列表 | `WidgetMetadata.modules[].functionName`（通常是 `loadList`），返回 `VideoItem[]` |
+| 详情/选集 | `loadDetail(link)` → `episodeItems[]`（每项要有 `link`/`id`） |
+| 播放线路 | `loadResource(epLink)` 或模块 `type: "stream"` 的模块 → `[{name,url,customHeaders}]` |
+| 搜索 | `WidgetMetadata.search.functionName` |
+
+`type: "danmu"` / `"subtitle"` 的模块会被跳过（不映射成库）。
+
+沙箱内可用：`Widget.http.*`、`Widget.tmdb.get`、`Widget.html.load`(cheerio)、
+`Widget.storage.*`、`Widget.sharedCache.*`、`console`、标准 Web API 子集。
+
+## 实现的 Emby 端点
+
+```
+/System/Info/Public  /System/Info  /System/Ping
+/Users/Public  /Users/AuthenticateByName  /Users  /Users/{id}
+/Users/{id}/Views  /Library/MediaFolders  /Library/VirtualFolders
+/Users/{id}/Items  /Items  /Users/{id}/Items/{id}  /Items/{id}
+/Users/{id}/Items/Latest  /Users/{id}/Items/Resume  /Shows/NextUp
+/Shows/{id}/Seasons  /Shows/{id}/Episodes
+/Search/Hints  /Genres  /Users/{id}/Genres
+/Items/{id}/Images/{Primary|Backdrop}/{idx}
+/Items/{id}/PlaybackInfo  /Videos/{id}/{stream,master.m3u8,original.m3u8}
+/Sessions/Playing*, /Users/{id}/Items/{id}/UserData, FavoriteItems, PlayedItems
+```
+
+映射关系：
+
+- 每个被勾选的模块 → 一个 `CollectionFolder`（视图）
+- 模块返回的 `VideoItem` → `Movie` 或 `Series`
+- `loadDetail().episodeItems` → `Season` + `Episode`（季号固定 1）
+- `loadResource()` → `MediaSources[]`（`Container: m3u8`, `SupportsDirectPlay: true`）
+- `Path` 指向本服务 `/emby/Videos/{epId}/stream` → **302** 到真实地址，并把模块给的
+  `customHeaders`（Referer/UA）带上；播放器不带 UA 也能播（实测 czzy 切片无 UA 可 206）
+
+## 已知限制
+
+- **不做转码**，只 DirectPlay：源是什么就得播放器能解什么（HLS/TS 普遍没问题）。
+- **不做 HLS 重写代理**：m3u8 里是绝对切片地址，播放器直连 CDN。若某源要求切片级
+  Referer，需要再加一层重写（`/Videos/{id}/index.m3u8` 改写为本地切片代理）。
+- Item ID 是 `fw` + sha1(moduleKey|link) 的 24 位，映射记录落 `data/items/<id>.json`；
+  清空 items 目录会让已收藏的 ID 失效。
+- 播放进度只存内存，更新会丢（不影响播放）。
+- 面板密码明文存 `data/config.json`（600），公网务必加 HTTPS 反代。
+
+## 文件
+
+```
+src/runtime.js   Forward 模块沙箱（Widget API 桥接）
+src/http.js      Widget.http 实现（params/redirect/base64/decodable）
+src/tmdb.js      Widget.tmdb.get（直连或 TMDB_PROXY）
+src/storage.js   Widget.storage / sharedCache
+src/emby.js      VideoItem → Emby Item / MediaSources
+src/server.js    Emby 路由 + 播放 302
+src/panel.js     面板（源管理、库映射、预览、账号）
+lib/cheerio.js   从 IPA 内 bundle 提取的 cheerio，免 npm
+```

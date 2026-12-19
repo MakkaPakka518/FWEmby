@@ -1,0 +1,645 @@
+'use strict';
+// FWEmby：把 Forward 的资源模块伪装成 Emby 服务
+// node src/server.js [--port 8096]
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { WidgetRuntime } = require('./runtime');
+const store = require('./store');
+const E = require('./emby');
+const panel = require('./panel');
+
+const argv = process.argv.slice(2);
+function arg(n, d) { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; }
+const PORT = Number(arg('port', process.env.FWEMBY_PORT || 8096));
+const HOST = arg('host', process.env.FWEMBY_HOST || '0.0.0.0');
+const updater = require('./updater');
+const VERSION = updater.currentVersion(path.join(__dirname, '..')) || require('../package.json').version || '0.0.0';
+
+const cfg = store.load();
+const runtime = new WidgetRuntime({ widgetDir: path.join(__dirname, '..', 'widgets') });
+
+// ---------- 缓存 ----------
+const listCache = new Map();   // key -> { at, items }
+const detailCache = new Map(); // link -> { at, item }
+const probeCache = new Map();  // url -> { at, data }
+const userDB = new Map();      // uid|id -> userdata
+const LIST_TTL = 5 * 60 * 1000;
+const DETAIL_TTL = 5 * 60 * 1000;
+const PROBE_TTL = 30 * 60 * 1000;
+
+// ---------- 工具 ----------
+function send(res, status, body, type) {
+  if (body == null) { res.writeHead(status, { 'Access-Control-Allow-Origin': '*' }); return res.end(); }
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+  res.writeHead(status, {
+    'Content-Type': type || 'application/json; charset=utf-8',
+    'Content-Length': buf.length,
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': '*',
+  });
+  res.end(buf);
+}
+
+function readBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      const s = Buffer.concat(chunks).toString('utf8');
+      if (!s) return resolve({});
+      try { resolve(JSON.parse(s)); } catch { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function queryResult(items, total, start) {
+  return { Items: items, TotalRecordCount: total != null ? total : items.length, StartIndex: start || 0 };
+}
+
+function baseUrl(req) {
+  const proto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `${HOST}:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+function tokenOf(req, url) {
+  const h = req.headers;
+  if (h['x-emby-token']) return String(h['x-emby-token']);
+  const auth = String(h['x-emby-authorization'] || h['authorization'] || '');
+  const m = /Token="([^"]+)"/.exec(auth) || /Bearer\s+(\S+)/.exec(auth);
+  if (m) return m[1];
+  return url.searchParams.get('api_key') || url.searchParams.get('X-Emby-Token') || '';
+}
+
+// ---------- 库 / 模块解析 ----------
+function enabledLibraries() { return (cfg.libraries || []).filter((l) => l.enabled !== false); }
+
+function libraryByKey(key) { return (cfg.libraries || []).find((l) => l.key === key); }
+
+function libraryFromViewId(id) {
+  return enabledLibraries().find((l) => store.viewId(l.key) === id) || null;
+}
+
+function moduleMetaOf(widgetId, moduleId) {
+  const w = runtime.get(widgetId);
+  if (!w) return null;
+  return (w.meta.modules || []).find((m) => m.id === moduleId) || null;
+}
+
+function moduleParams(lib) {
+  const meta = moduleMetaOf(lib.widgetId, lib.moduleId);
+  const out = {};
+  for (const p of (meta && meta.params) || []) {
+    if (p.default !== undefined) out[p.name] = p.default;
+    else if (p.value !== undefined && p.value !== '') out[p.name] = p.value;
+  }
+  return { ...out, ...(lib.params || {}) };
+}
+
+async function callModule(lib, functionName, params) {
+  const w = runtime.get(lib.widgetId);
+  if (!w) throw new Error(`widget 未加载: ${lib.widgetId}`);
+  return runtime.invoke(lib.widgetId, functionName, params, { timeout: 60000 });
+}
+
+async function loadList(lib, page = 1) {
+  const key = lib.key + '|' + page;
+  const hit = listCache.get(key);
+  if (hit && Date.now() - hit.at < LIST_TTL) return hit.items;
+  const meta = moduleMetaOf(lib.widgetId, lib.moduleId);
+  const fn = (meta && meta.functionName) || 'loadList';
+  const params = { ...moduleParams(lib), page };
+  const { result } = await callModule(lib, fn, params);
+  const items = Array.isArray(result) ? result : [];
+  listCache.set(key, { at: Date.now(), items });
+  return items;
+}
+
+async function searchModule(lib, keyword, page = 1) {
+  const w = runtime.get(lib.widgetId);
+  if (!w || !w.meta.search || !w.meta.search.functionName) return [];
+  const params = { ...moduleParams(lib), ...(w.meta.search.params || []).reduce((a, p) => a, {}), keyword, page };
+  const { result } = await callModule(lib, w.meta.search.functionName, params);
+  return Array.isArray(result) ? result : [];
+}
+
+async function loadDetail(lib, link) {
+  const key = lib.key + '|' + link;
+  const hit = detailCache.get(key);
+  if (hit && Date.now() - hit.at < DETAIL_TTL) return hit.item;
+  const { result } = await callModule(lib, 'loadDetail', link);
+  detailCache.set(key, { at: Date.now(), item: result || {} });
+  return result || {};
+}
+
+async function loadResource(lib, epLink, episode) {
+  const w = runtime.get(lib.widgetId);
+  if (!w) throw new Error('widget 未加载');
+  // 两种调用形态：字符串 link（资源站模块）或对象（需要 params 的模块）
+  try {
+    const { result } = await callModule(lib, 'loadResource', epLink);
+    if (Array.isArray(result)) return result;
+  } catch (e) { /* 落到对象形态 */ }
+  const { result } = await callModule(lib, 'loadResource', { link: epLink, id: epLink, episode });
+  return Array.isArray(result) ? result : [];
+}
+
+// ---------- 列表记录 -> Emby 条目 ----------
+function recordFor(lib, item) {
+  const base = lib.baseUrl || '';
+  const poster = E.itemPoster(item, base);
+  const backdrop = E.itemBackdrop(item, base);
+  const record = {
+    moduleKey: lib.key,
+    widgetId: lib.widgetId,
+    moduleId: lib.moduleId,
+    link: item.link || item.id,
+    meta: {
+      title: item.title || item.name,
+      mediaType: item.mediaType,
+      description: item.description,
+      rating: item.rating,
+      releaseDate: item.releaseDate,
+      genreTitle: item.genreTitle,
+      genreItems: item.genreItems,
+      posterUrl: poster,
+      backdropUrl: backdrop,
+    },
+    baseUrl: base,
+    kind: 'item',
+  };
+  record.id = store.putItem(record);
+  return record;
+}
+
+function embyItemFromRecord(record, item, ctx, detailKnown) {
+  const lib = libraryByKey(record.moduleKey);
+  const meta = moduleMetaOf(record.widgetId, record.moduleId);
+  return E.listItem(record, item, ctx, userDB, meta, detailKnown);
+}
+
+function ctxOf(req, uid) {
+  return { serverId: cfg.serverId, serverUrl: baseUrl(req), uid: uid || 'panel' };
+}
+
+// ---------- 播放探测 ----------
+async function probeHls(url, headers = {}) {
+  const hit = probeCache.get(url);
+  if (hit && Date.now() - hit.at < PROBE_TTL) return hit.data;
+  try {
+    const res = await fetch(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', ...headers },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (!text.includes('#EXTM3U')) return null;
+    const lines = text.split(/\r?\n/);
+    let bandwidth, width, height, duration = 0;
+    const subtitles = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.startsWith('#EXT-X-STREAM-INF')) {
+        const bw = /BANDWIDTH=(\d+)/.exec(l); if (bw) bandwidth = Number(bw[1]);
+        const rs = /RESOLUTION=(\d+)x(\d+)/.exec(l); if (rs) { width = Number(rs[1]); height = Number(rs[2]); }
+      }
+      if (l.startsWith('#EXT-X-MEDIA') && /TYPE=SUBTITLES/.test(l)) {
+        const name = /NAME="([^"]*)"/.exec(l); const lang = /LANGUAGE="([^"]*)"/.exec(l);
+        const uri = /URI="([^"]*)"/.exec(l);
+        const def = /DEFAULT=YES/.test(l);
+        if (uri) subtitles.push({ name: name && name[1], language: lang && lang[1], url: new URL(uri[1], url).toString(), default: def });
+      }
+      const ext = /^#EXTINF:([\d.]+)/.exec(l); if (ext) duration += Number(ext[1]);
+    }
+    const data = { bandwidth, width, height, duration: duration || undefined, subtitles };
+    probeCache.set(url, { at: Date.now(), data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- 主路由 ----------
+const server = http.createServer(async (req, res) => {
+  const full = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let p = decodeURIComponent(full.pathname).replace(/\/+$/, '') || '/';
+  const method = req.method;
+  if (p.toLowerCase().startsWith('/emby/')) p = p.slice(5);
+  else if (p.toLowerCase() === '/emby') p = '/';
+
+  try {
+    // 面板
+    if (p === '/' || p === '/panel' || p.startsWith('/panel/') || p.startsWith('/api/panel')) {
+      return await panel.handle(req, res, p, full, { cfg, store, runtime, send, readBody, baseUrl, VERSION, updater, refresh: refreshSources });
+    }
+
+    // 公开端点
+    if (p === '/System/Ping') return send(res, 200, 'Emby Server', 'text/plain');
+    if (p === '/System/Info/Public') {
+      return send(res, 200, {
+        LocalAddress: '', ServerName: cfg.serverName, Version: '4.8.11.0', ProductName: 'Emby Server',
+        OperatingSystem: 'Linux', Id: cfg.serverId, FWEmbyVersion: VERSION,
+        StartupWizardCompleted: true,
+      });
+    }
+    if (p === '/Users/Public') {
+      return send(res, 200, (cfg.users || []).map((u) => ({ Name: u.username, Id: u.id, HasPassword: true, HasConfiguredPassword: true })));
+    }
+    if (p === '/Users/AuthenticateByName' && method === 'POST') {
+      const body = await readBody(req);
+      const username = String(body.Username || body.username || '');
+      const pw = String(body.Pw != null ? body.Pw : (body.Password || body.password || ''));
+      const ok = store.verifyUser(username, pw);
+      if (!ok) return send(res, 401, { ErrorMessage: 'Invalid user or password' });
+      const token = store.createSession(ok);
+      const auth = String(req.headers['x-emby-authorization'] || req.headers.authorization || '');
+      const pick = (re) => { const m = re.exec(auth); return m ? m[1] : ''; };
+      return send(res, 200, {
+        User: { Name: ok.username, Id: ok.id, ServerId: cfg.serverId, HasPassword: true, HasConfiguredPassword: true,
+          Policy: { IsAdministrator: false, IsHidden: false, EnableAllFolders: true, EnabledFolders: [], EnableContentDownloading: true } },
+        SessionInfo: {
+          Id: crypto.randomUUID().replace(/-/g, ''), UserId: ok.id, UserName: ok.username,
+          Client: pick(/Client="([^"]*)"/) || String(body.Client || 'Emby'),
+          DeviceName: pick(/Device="([^"]*)"/) || String(body.DeviceName || 'Emby Client'),
+          DeviceId: String(body.DeviceId || pick(/DeviceId="([^"]*)"/) || ''),
+          ApplicationVersion: '1.0.0', IsActive: true, SupportsMediaControl: true, SupportsRemoteControl: true,
+          NowPlayingItem: null, PlayState: { CanSeek: true, IsPaused: false, IsMuted: false, RepeatMode: 'RepeatNone', PositionTicks: 0 },
+          AdditionalUsers: [], ServerId: cfg.serverId,
+        },
+        AccessToken: token, ServerId: cfg.serverId,
+      });
+    }
+
+    // 认证
+    const token = tokenOf(req, full);
+    const user = store.sessionUser(token);
+    if (!user) return send(res, 401, { ErrorMessage: 'Unauthorized' });
+    const uid = user.id;
+    const ctx = ctxOf(req, uid);
+
+    if (p === '/System/Info') {
+      return send(res, 200, {
+        ServerName: cfg.serverName, Version: '4.8.11.0', Id: cfg.serverId,
+        OperatingSystem: 'Linux', SystemUpdateLevel: 'Release', HasPendingRestart: false,
+        OperatingSystemDisplayName: 'Linux', IsShuttingDown: false, SupportsLibraryMonitor: false,
+        WebSocketPortNumber: 0, CompletedInstallation: true, CanSelfRestart: false, CanSelfUpdate: false,
+        LibraryScanRunning: false, CachePath: '', ItemsByNamePath: '', MetadataPath: '',
+        TranscodingTempPath: '', HasUpdateAvailable: false, IsXboxSandbox: false, SystemId: cfg.serverId,
+        FWEmbyVersion: VERSION,
+      });
+    }
+    if (p === '/System/Configuration' || p === '/Branding/Configuration') return send(res, 200, { LoginDisclaimer: '', CustomCss: '' });
+    if (p === '/Users') return send(res, 200, (cfg.users || []).map((u) => ({ Name: u.username, Id: u.id, ServerId: cfg.serverId, HasPassword: true })));
+    if (/^\/Users\/[^/]+$/.test(p)) {
+      const u = (cfg.users || []).find((x) => x.id === p.split('/')[2]) || user;
+      return send(res, 200, { Name: u.username, Id: u.id, ServerId: cfg.serverId, HasPassword: true,
+        Policy: { IsAdministrator: false, EnableAllFolders: true, EnabledFolders: [], EnableContentDownloading: true } });
+    }
+
+    // 视图（虚拟库）
+    if (/^\/Users\/[^/]+\/Views$/.test(p) || p === '/Library/MediaFolders') {
+      const libs = enabledLibraries();
+      return send(res, 200, queryResult(libs.map((l) => E.viewItem(l, ctx, userDB)), libs.length, 0));
+    }
+    if (p === '/Library/VirtualFolders') {
+      return send(res, 200, enabledLibraries().map((l) => ({ Name: l.name, Locations: [], CollectionType: l.collection || 'movies', LibraryOptions: {} })));
+    }
+
+    // Latest / Resume / NextUp
+    if (/^\/Users\/[^/]+\/Items\/Latest$/.test(p)) {
+      const parentId = full.searchParams.get('ParentId') || '';
+      const limit = Math.min(50, Number(full.searchParams.get('Limit') || 16));
+      const libs = parentId ? [libraryFromViewId(parentId)].filter(Boolean) : enabledLibraries();
+      const out = [];
+      for (const lib of libs) {
+        try {
+          const items = await loadList(lib, 1);
+          out.push(...items.slice(0, limit).map((it) => {
+            const rec = recordFor(lib, it);
+            return embyItemFromRecord(rec, it, ctx, false);
+          }));
+        } catch {}
+      }
+      return send(res, 200, out.slice(0, limit));
+    }
+    if (/^\/Users\/[^/]+\/Items\/Resume$/.test(p) || p === '/Shows/NextUp') return send(res, 200, queryResult([], 0, 0));
+    if (/^\/Users\/[^/]+\/Suggestions$/.test(p)) return send(res, 200, queryResult([], 0, 0));
+
+    // 搜索
+    if (p === '/Search/Hints') {
+      const term = full.searchParams.get('SearchTerm') || '';
+      if (!term) return send(res, 200, { SearchHints: [], TotalRecordCount: 0 });
+      const hints = [];
+      for (const lib of enabledLibraries()) {
+        try {
+          const items = await searchModule(lib, term, 1);
+          for (const it of items.slice(0, 20)) {
+            const rec = recordFor(lib, it);
+            const item = embyItemFromRecord(rec, it, ctx, false);
+            hints.push({
+              ItemId: rec.id, Id: rec.id, Name: item.Name, Type: item.Type, MediaType: 'Video',
+              ProductionYear: item.ProductionYear, PrimaryImageTag: item.ImageTags && item.ImageTags.Primary,
+            });
+          }
+        } catch {}
+      }
+      return send(res, 200, { SearchHints: hints, TotalRecordCount: hints.length });
+    }
+
+    // 列表
+    if (/^\/Users\/[^/]+\/Items$/.test(p) || p === '/Items') {
+      return send(res, 200, await handleItems(full, ctx, uid));
+    }
+
+    // 单项
+    let m;
+    if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)$/.exec(p)) || (m = /^\/Items\/([^/]+)$/.exec(p))) {
+      return send(res, 200, await itemById(m[1], ctx, uid));
+    }
+
+    // 季 / 集
+    if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 200, queryResult([], 0, 0));
+      const lib = libraryByKey(rec.moduleKey);
+      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
+      return send(res, 200, queryResult([E.seasonItem(rec, detail, ctx, userDB)], 1, 0));
+    }
+    if ((m = /^\/Shows\/([^/]+)\/Episodes$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 200, queryResult([], 0, 0));
+      const lib = libraryByKey(rec.moduleKey);
+      const detail = lib ? await loadDetail(lib, rec.link) : {};
+      const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(rec, detail, ep, index, ctx, userDB, false));
+      const start = Number(full.searchParams.get('StartIndex') || 0);
+      const limit = Number(full.searchParams.get('Limit') || eps.length);
+      return send(res, 200, queryResult(eps.slice(start, start + limit), eps.length, start));
+    }
+
+    // 图片
+    if ((m = /^\/Items\/([^/]+)\/Images(?:\/([^/]+))?(?:\/\d+)?$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, null);
+      const kind = m[2] || 'Primary';
+      let url = kind === 'Backdrop' ? (rec.meta && rec.meta.backdropUrl) : (rec.meta && rec.meta.posterUrl);
+      if (!url) url = kind === 'Backdrop' ? (rec.meta && rec.meta.posterUrl) : (rec.meta && rec.meta.backdropUrl);
+      if (!url) {
+        // 可能是 view
+        const lib = libraryFromViewId(m[1]);
+        if (lib) return send(res, 404, null);
+        return send(res, 404, null);
+      }
+      try {
+        const img = await E.fetchImage(url, rec.imageHeaders || {});
+        res.writeHead(200, {
+          'Content-Type': img.contentType, 'Content-Length': img.buf.length,
+          'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+        });
+        return res.end(img.buf);
+      } catch (e) {
+        return send(res, 404, null);
+      }
+    }
+
+    // 播放信息
+    if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
+      if (method === 'POST') await readBody(req);
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, { ErrorMessage: 'item not found' });
+      const lib = libraryByKey(rec.moduleKey);
+      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
+      let epLink = rec.link; let epNumber = 1;
+      if (rec.kind === 'ep' && Array.isArray(detail.episodeItems)) {
+        const ep = detail.episodeItems[rec.index || 0];
+        if (ep) { epLink = ep.link || ep.id; epNumber = ep.episode || (rec.index || 0) + 1; }
+      } else if (Array.isArray(detail.episodeItems) && detail.episodeItems[0]) {
+        const ep = detail.episodeItems[0];
+        epLink = ep.link || ep.id; epNumber = ep.episode || 1;
+      }
+      const streams = await loadResource(lib, epLink, epNumber);
+      if (!streams.length) return send(res, 200, { MediaSources: [], PlaySessionId: crypto.randomUUID().replace(/-/g, '') });
+      const probes = await Promise.all(streams.map((s) => probeHls(s.url, s.customHeaders || s.headers || {}).catch(() => null)));
+      const sources = streams.map((s, i) => E.mediaSourceFor(m[1], s, probes[i], ctx));
+      return send(res, 200, {
+        MediaSources: sources.map(({ _headers, _sourceUrl, ...rest }) => rest),
+        PlaySessionId: crypto.randomUUID().replace(/-/g, ''),
+      });
+    }
+
+    // 播放重定向（带防盗链头，服务端 302）
+    if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, { ErrorMessage: 'item not found' });
+      const lib = libraryByKey(rec.moduleKey);
+      const detail = rec.detail || (lib ? await loadDetail(lib, rec.link) : {});
+      let epLink = rec.link; let epNumber = 1;
+      if (rec.kind === 'ep' && Array.isArray(detail.episodeItems)) {
+        const ep = detail.episodeItems[rec.index || 0];
+        if (ep) { epLink = ep.link || ep.id; epNumber = ep.episode || (rec.index || 0) + 1; }
+      } else if (Array.isArray(detail.episodeItems) && detail.episodeItems[0]) {
+        const ep = detail.episodeItems[0]; epLink = ep.link || ep.id; epNumber = ep.episode || 1;
+      }
+      const streams = await loadResource(lib, epLink, epNumber);
+      if (!streams.length) return send(res, 404, { ErrorMessage: 'no stream' });
+      const idx = Number((/-src-(\d+)$/.exec(full.searchParams.get('MediaSourceId') || '') || [])[1] || 0);
+      const target = (streams[idx] || streams[0]).url;
+      res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+
+    // 播放进度上报
+    if (p.startsWith('/Sessions/Playing')) {
+      let body = {};
+      try { body = await readBody(req); } catch {}
+      const id = body.ItemId;
+      if (id) {
+        const d = { ...(userDB.get(uid + '|' + id) || {}) };
+        if (body.PositionTicks != null) d.PlaybackPositionTicks = body.PositionTicks;
+        if (p.endsWith('/Stopped')) { d.Played = true; d.LastPlayedDate = new Date().toISOString(); d.PlayCount = (d.PlayCount || 0) + 1; }
+        userDB.set(uid + '|' + id, d);
+      }
+      return send(res, 204, null);
+    }
+
+    // UserData
+    if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)\/UserData$/.exec(p))) {
+      if (method === 'GET') return send(res, 200, E.userData(m[1], uid, userDB));
+      const body = await readBody(req);
+      const d = { ...(userDB.get(uid + '|' + m[1]) || {}), ...body };
+      userDB.set(uid + '|' + m[1], d);
+      return send(res, 200, E.userData(m[1], uid, userDB));
+    }
+    if ((m = /^\/Users\/[^/]+\/(FavoriteItems|PlayedItems)\/([^/]+)$/.exec(p))) {
+      const id = m[2];
+      const d = { ...(userDB.get(uid + '|' + id) || {}) };
+      if (m[1] === 'FavoriteItems') d.IsFavorite = method !== 'DELETE';
+      else if (method === 'DELETE') { d.Played = false; d.PlaybackPositionTicks = 0; }
+      else { d.Played = true; d.PlayCount = (d.PlayCount || 0) + 1; d.LastPlayedDate = new Date().toISOString(); }
+      userDB.set(uid + '|' + id, d);
+      return send(res, 200, E.userData(id, uid, userDB));
+    }
+
+    if (p === '/Sessions') return send(res, 200, []);
+    if (p === '/Devices' || p === '/Devices/Options') return send(res, 200, { Items: [], TotalRecordCount: 0 });
+    if (p === '/Genres' || /^\/Users\/[^/]+\/Genres$/.test(p)) {
+      const tags = new Set();
+      for (const lib of enabledLibraries()) {
+        try {
+          for (const it of await loadList(lib, 1)) E.genresOf(it).forEach((g) => tags.add(g));
+        } catch {}
+      }
+      return send(res, 200, queryResult([...tags].map((t) => ({
+        Name: t, ServerId: cfg.serverId, Id: 'genre-' + E.hashTag(t).slice(0, 10),
+        Type: 'Genre', IsFolder: true, ImageTags: {}, BackdropImageTags: [],
+      })), tags.size, 0));
+    }
+
+    if (!p.startsWith('/api/panel')) console.log('[emby] unhandled', method, p);
+    return send(res, 404, { ErrorMessage: 'Not found: ' + p });
+  } catch (e) {
+    console.error('[emby]', method, p, e.message);
+    return send(res, e.status || 500, { ErrorMessage: e.message });
+  }
+});
+
+// ---------- 列表处理 ----------
+async function handleItems(url, ctx, uid) {
+  const sp = url.searchParams;
+  const start = Math.max(0, Number(sp.get('StartIndex') || 0));
+  const limit = Math.min(200, Math.max(1, Number(sp.get('Limit') || 50)));
+  const parentId = sp.get('ParentId') || '';
+  const types = (sp.get('IncludeItemTypes') || '').split(',').filter(Boolean);
+  const search = sp.get('SearchTerm') || '';
+  const ids = (sp.get('Ids') || '').split(',').filter(Boolean);
+
+  if (ids.length) {
+    const items = [];
+    for (const id of ids.slice(0, 100)) { try { items.push(await itemById(id, ctx, uid)); } catch {} }
+    return queryResult(items, items.length, 0);
+  }
+
+  // 季 -> 集
+  const seasonRec = store.getItem(parentId);
+  if (seasonRec && seasonRec.kind === 'season') {
+    const lib = libraryByKey(seasonRec.moduleKey);
+    const detail = lib ? await loadDetail(lib, seasonRec.link) : {};
+    const eps = E.flattenEpisodeList(detail).map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, false));
+    return queryResult(eps.slice(start, start + limit), eps.length, start);
+  }
+  // 剧集（Series）父级 -> 季
+  if (seasonRec && seasonRec.kind === 'item') {
+    const lib = libraryByKey(seasonRec.moduleKey);
+    const detail = lib ? await loadDetail(lib, seasonRec.link) : {};
+    const eps = E.flattenEpisodeList(detail);
+    if (types.includes('Episode')) {
+      const list = eps.map(({ ep, index }) => E.episodeItem(seasonRec, detail, ep, index, ctx, userDB, false));
+      return queryResult(list.slice(start, start + limit), list.length, start);
+    }
+    if (eps.length) return queryResult([E.seasonItem(seasonRec, detail, ctx, userDB)], 1, start);
+  }
+
+  // 库 -> 条目
+  const lib = libraryFromViewId(parentId);
+  const libs = lib ? [lib] : enabledLibraries();
+  if (!libs.length) return queryResult([], 0, start);
+
+  const out = [];
+  for (const l of libs) {
+    let items = [];
+    try {
+      items = search ? await searchModule(l, search, 1) : await loadList(l, Math.floor(start / limit) + 1);
+    } catch (e) {
+      console.error('[list]', l.key, e.message);
+      continue;
+    }
+    for (const it of items) {
+      const rec = recordFor(l, it);
+      out.push(embyItemFromRecord(rec, it, ctx, false));
+    }
+  }
+  return queryResult(out.slice(start, start + limit), out.length, start);
+}
+
+async function itemById(id, ctx, uid) {
+  if (!id) throw Object.assign(new Error('missing id'), { status: 400 });
+
+  // 视图
+  const lib = libraryFromViewId(id);
+  if (lib) return E.viewItem(lib, ctx, userDB);
+
+  const rec = store.getItem(id);
+  if (!rec) throw Object.assign(new Error('item not found: ' + id), { status: 404 });
+  const libDef = libraryByKey(rec.moduleKey);
+  const detail = rec.detail || (libDef ? await loadDetail(libDef, rec.link) : {});
+  if (!rec.detail && libDef) {
+    rec.detail = detail;
+    store.putItem(rec);
+  }
+
+  if (rec.kind === 'season') return E.seasonItem(rec, detail, ctx, userDB);
+  if (rec.kind === 'ep') {
+    const ep = (detail.episodeItems || [])[rec.index || 0] || { title: rec.meta && rec.meta.title };
+    return E.episodeItem(rec, detail, ep, rec.index || 0, ctx, userDB, true);
+  }
+
+  // 详情
+  const merged = { ...(rec.meta || {}), ...(detail || {}) };
+  const meta = moduleMetaOf(rec.widgetId, rec.moduleId);
+  const movie = E.isMovieItem(merged || {}, meta);
+  const base = rec.baseUrl || '';
+  const fields = E.baseFields(merged, base, ctx);
+  const item = {
+    ...fields,
+    Id: rec.id,
+    Type: movie ? 'Movie' : 'Series',
+    MediaType: 'Video',
+    IsFolder: !movie,
+    ParentId: store.viewId(rec.moduleKey),
+    UserData: E.userData(rec.id, ctx.uid || uid, userDB),
+  };
+  const eps = Array.isArray(detail.episodeItems) ? detail.episodeItems : [];
+  if (!movie && eps.length) {
+    item.ChildCount = eps.length;
+    item.RecursiveItemCount = eps.length;
+    item.Status = 'Continuing';
+    // 有些客户端详情页直接读 MediaSources/Path，这里补第一条
+    const ep0 = eps[0];
+    const epId = store.putItem({ ...rec, kind: 'ep', index: 0 });
+    item.Path = `${ctx.serverUrl}/emby/Videos/${epId}/stream?static=true`;
+    item.Container = 'm3u8';
+  }
+  if (movie) {
+    item.Path = `${ctx.serverUrl}/emby/Videos/${rec.id}/stream?static=true`;
+    item.Container = 'm3u8';
+  }
+  return item;
+}
+
+// ---------- 源刷新 ----------
+function refreshSources() {
+  for (const s of cfg.sources || []) {
+    if (s.enabled === false) continue;
+    try {
+      if (!runtime.get(s.widgetId)) runtime.loadFile(path.join(__dirname, '..', 'widgets', s.file));
+    } catch (e) {
+      console.error('[source]', s.file, e.message);
+    }
+  }
+}
+
+refreshSources();
+
+server.listen(PORT, HOST, () => {
+  try { fs.writeFileSync(path.join(store.DATA, 'server.pid'), String(process.pid)); } catch {}
+  try { updater.onServerReady({ dataDir: store.DATA, currentVersion: VERSION }); } catch {}
+  console.log(`FWEmby listening on http://${HOST}:${PORT}  (Emby base: http://<ip>:${PORT}/emby)`);
+  console.log(`panel password: ${cfg.panelPassword}`);
+  console.log(`libraries: ${enabledLibraries().length}, users: ${(cfg.users || []).length}, sources: ${(cfg.sources || []).length}`);
+});
+
+process.on('uncaughtException', (e) => console.error('[uncaught]', e));
+process.on('unhandledRejection', (e) => console.error('[unhandled]', e && e.message));

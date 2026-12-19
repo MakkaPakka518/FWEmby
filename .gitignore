@@ -1,0 +1,5 @@
+data/
+widgets/*.js
+!widgets/.gitkeep
+node_modules/
+*.log

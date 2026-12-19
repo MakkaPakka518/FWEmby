@@ -1,0 +1,12 @@
+services:
+  fwemby:
+    build: .
+    container_name: fwemby
+    ports: ["8096:8096"]
+    environment:
+      - FWEMBY_PANEL_PASSWORD=${FWEMBY_PANEL_PASSWORD:-}
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+    volumes:
+      - ./data:/app/data
+      - ./widgets:/app/widgets
+    restart: unless-stopped

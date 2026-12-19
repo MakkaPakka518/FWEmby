@@ -1,0 +1,360 @@
+'use strict';
+// 面板：源管理、模块映射、账号、预览
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const COOKIE = 'fwemby_panel';
+const PORT_OF = (req) => (req && req.socket && req.socket.localPort) || 8096;
+const TOKEN_FILE = path.join(__dirname, '..', 'data', 'panel-token');
+let panelToken = null;
+function currentToken() {
+  if (panelToken) return panelToken;
+  try { panelToken = fs.readFileSync(TOKEN_FILE, 'utf8').trim(); } catch {}
+  return panelToken;
+}
+
+function panelAuthed(req) {
+  const raw = String(req.headers.cookie || '');
+  const m = new RegExp(COOKIE + '=([^;]+)').exec(raw);
+  return !!(m && currentToken() && m[1] === currentToken());
+}
+
+function setCookie(res, value) {
+  res.setHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
+}
+
+async function handle(req, res, p, url, ctx) {
+  const { cfg, store, runtime, send, readBody, baseUrl, VERSION, updater } = ctx;
+
+  // 登录
+  if (p === '/api/panel/login' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (String(body.password || '') === String(cfg.panelPassword)) {
+      panelToken = crypto.randomBytes(16).toString('hex');
+      try { fs.writeFileSync(TOKEN_FILE, panelToken, { mode: 0o600 }); } catch {}
+      setCookie(res, panelToken);
+      return send(res, 200, { ok: true });
+    }
+    return send(res, 401, { error: '密码错误' });
+  }
+  if (p === '/api/panel/logout') { panelToken = null; try { fs.unlinkSync(TOKEN_FILE); } catch {} setCookie(res, ''); return send(res, 200, { ok: true }); }
+
+  if (p === '/panel' || p === '/' || p.startsWith('/panel/')) {
+    return send(res, 200, HTML, 'text/html; charset=utf-8');
+  }
+
+  if (!panelAuthed(req)) return send(res, 401, { error: 'unauthorized' });
+
+  if (p === '/api/panel/state') {
+    return send(res, 200, {
+      server: { name: cfg.serverName, id: cfg.serverId, version: VERSION, embyUrl: baseUrl(req) + '/emby' },
+      update: updater ? updater.publicSnapshot(store.DATA, VERSION) : null,
+      sources: cfg.sources || [],
+      libraries: (cfg.libraries || []).map((l) => ({
+        ...l, handler: handlerOf(l), viewId: store.viewId(l.key),
+      })),
+      users: (cfg.users || []).map((u) => ({ id: u.id, username: u.username })),
+      widgets: runtime.list().map((w) => ({
+        id: w.id, title: w.title, version: w.version, file: w.file,
+        modules: (w.modules || []).map((m) => ({
+          id: m.id, title: m.title, type: m.type || null,
+          functionName: m.functionName, params: (m.params || []).map((x) => ({ name: x.name, title: x.title, type: x.type, value: x.value, default: x.default })),
+          cacheDuration: m.cacheDuration,
+        })),
+        search: w.search ? { functionName: w.search.functionName, title: w.search.title } : null,
+      })),
+    });
+  }
+
+  // 添加源
+  if (p === '/api/panel/sources' && req.method === 'POST') {
+    const body = await readBody(req, 8 * 1024 * 1024);
+    let content = body.content || '';
+    let name = String(body.name || '');
+    if (!content && body.url) {
+      const r = await fetch(body.url, { redirect: 'follow', signal: AbortSignal.timeout(20000) });
+      if (!r.ok) return send(res, 502, { error: `下载失败 ${r.status}` });
+      content = await r.text();
+      if (!name) name = path.basename(new URL(body.url).pathname) || 'widget.js';
+    }
+    if (!content) return send(res, 400, { error: '缺少 content 或 url' });
+    name = (name || 'widget').replace(/[^\w.-]/g, '_');
+    if (!name.endsWith('.js')) name += '.js';
+    const dir = path.join(__dirname, '..', 'widgets');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, content);
+    let widgetId;
+    try { widgetId = runtime.loadFile(file); } catch (e) { return send(res, 400, { error: '加载失败: ' + e.message }); }
+    const meta = runtime.get(widgetId).meta;
+    cfg.sources = (cfg.sources || []).filter((s) => s.file !== name);
+    cfg.sources.push({ file: name, widgetId, title: meta.title, version: meta.version, enabled: true, addedAt: Date.now() });
+    // 自动把该 widget 的列表类模块登记为库
+    for (const m of meta.modules || []) {
+      if (m.type === 'stream' || m.type === 'danmu' || m.type === 'subtitle') continue;
+      const key = widgetId + '/' + m.id;
+      if (!(cfg.libraries || []).some((l) => l.key === key)) {
+        cfg.libraries.push({
+          key, widgetId, moduleId: m.id,
+          name: `${meta.title} · ${m.title}`,
+          collection: 'movies', enabled: true, params: {}, order: cfg.libraries.length,
+        });
+      }
+    }
+    store.save();
+    return send(res, 200, { ok: true, widgetId, title: meta.title });
+  }
+
+  if (p === '/api/panel/sources' && req.method === 'DELETE') {
+    const file = url.searchParams.get('file') || '';
+    const s = (cfg.sources || []).find((x) => x.file === file);
+    if (s) {
+      cfg.sources = cfg.sources.filter((x) => x.file !== file);
+      cfg.libraries = (cfg.libraries || []).filter((l) => l.widgetId !== s.widgetId);
+      runtime.remove(s.widgetId);
+      try { fs.unlinkSync(path.join(__dirname, '..', 'widgets', file)); } catch {}
+      store.save();
+    }
+    return send(res, 200, { ok: true });
+  }
+
+  // 更新库配置
+  if (p === '/api/panel/libraries' && req.method === 'POST') {
+    const body = await readBody(req);
+    const lib = (cfg.libraries || []).find((l) => l.key === body.key);
+    if (!lib) return send(res, 404, { error: 'library not found' });
+    for (const k of ['name', 'collection', 'enabled', 'params', 'order']) {
+      if (body[k] !== undefined) lib[k] = body[k];
+    }
+    store.save();
+    return send(res, 200, { ok: true });
+  }
+
+  // 预览
+  if (p === '/api/panel/preview' && req.method === 'POST') {
+    const body = await readBody(req);
+    const lib = (cfg.libraries || []).find((l) => l.key === body.key);
+    if (!lib) return send(res, 404, { error: 'library not found' });
+    const w = runtime.get(lib.widgetId);
+    if (!w) return send(res, 400, { error: 'widget 未加载' });
+    const mod = (w.meta.modules || []).find((m) => m.id === lib.moduleId);
+    const params = { ...(lib.params || {}), ...(body.params || {}) };
+    for (const pr of (mod && mod.params) || []) if (params[pr.name] === undefined && pr.value !== undefined) params[pr.name] = pr.value;
+    if (body.page) params.page = body.page;
+    try {
+      const out = await runtime.invoke(lib.widgetId, (mod && mod.functionName) || 'loadList', params, { timeout: 60000 });
+      return send(res, 200, { elapsedMs: out.elapsedMs, count: Array.isArray(out.result) ? out.result.length : 0, items: (out.result || []).slice(0, 8) });
+    } catch (e) {
+      return send(res, 500, { error: e.message });
+    }
+  }
+
+  // 账号
+  if (p === '/api/panel/users' && req.method === 'POST') {
+    const body = await readBody(req);
+    const username = String(body.username || '').trim();
+    const password = String(body.password || '');
+    if (!username || password.length < 4) return send(res, 400, { error: '用户名必填，密码至少 4 位' });
+    const u = store.addUser(username, password);
+    return send(res, 200, { ok: true, id: u.id, username: u.username });
+  }
+  if (p === '/api/panel/users' && req.method === 'DELETE') {
+    const id = url.searchParams.get('id');
+    cfg.users = (cfg.users || []).filter((u) => u.id !== id);
+    store.save();
+    return send(res, 200, { ok: true });
+  }
+
+  // 在线更新
+  if (p === '/api/panel/update/check' && req.method === 'POST') {
+    try {
+      const snap = await updater.checkForUpdate({ dataDir: store.DATA, currentVersion: VERSION });
+      return send(res, 200, snap);
+    } catch (e) { return send(res, 502, { error: e.message }); }
+  }
+  if (p === '/api/panel/update/status') {
+    return send(res, 200, updater.publicSnapshot(store.DATA, VERSION));
+  }
+  if (p === '/api/panel/update/start' && req.method === 'POST') {
+    try {
+      updater.startUpdate({ dataDir: store.DATA, currentVersion: VERSION, port: cfg.port || PORT_OF(req), installDir: path.join(__dirname, '..') });
+      return send(res, 200, { started: true });
+    } catch (e) { return send(res, 400, { error: e.message }); }
+  }
+
+  // 修改面板密码
+  if (p === '/api/panel/password' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (String(body.old || '') !== String(cfg.panelPassword)) return send(res, 401, { error: '原密码错误' });
+    if (String(body.new || '').length < 6) return send(res, 400, { error: '新密码至少 6 位' });
+    cfg.panelPassword = String(body.new);
+    store.save();
+    return send(res, 200, { ok: true });
+  }
+
+  return send(res, 404, { error: 'no route' });
+}
+
+function handlerOf(lib) {
+  return lib.moduleId;
+}
+
+// ---------- 前端 ----------
+const HTML = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FWEmby 面板</title>
+<style>
+:root{--bg:#0e1116;--card:#161b22;--line:#242c36;--fg:#e6edf3;--dim:#8b949e;--acc:#3fb950;--blue:#58a6ff;--red:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:18px}
+h1{font-size:19px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px;color:var(--blue)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+input,select,textarea,button{font:inherit;color:var(--fg);background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+textarea{width:100%;min-height:90px;font-family:ui-monospace,Menlo,monospace;font-size:12px}
+button{cursor:pointer;background:#1f6feb;border-color:#1f6feb}button.ghost{background:transparent;border-color:var(--line)}
+button.danger{background:transparent;border-color:#5a1f1f;color:var(--red)}
+button:active{transform:scale(.98)}
+table{width:100%;border-collapse:collapse;min-width:620px}.tblwrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.lname{min-width:140px}.lparam{min-width:200px}td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left;font-size:13px}
+th{color:var(--dim);font-weight:500}
+.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--dim)}
+.tag{display:inline-block;padding:2px 7px;border-radius:99px;border:1px solid var(--line);font-size:11px;color:var(--dim)}
+.ok{color:var(--acc)}.err{color:var(--red)}
+#login{max-width:340px;margin:12vh auto}
+.hint{color:var(--dim);font-size:12px}
+pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:280px;font-size:12px}
+</style></head><body>
+<div class="wrap">
+<div id="login" style="display:none"><div class="card"><h1>FWEmby</h1>
+<p class="hint">输入面板管理密码（服务端启动日志里有）</p>
+<div class="row"><input id="pw" type="password" placeholder="面板密码" style="flex:1"><button onclick="login()">进入</button></div>
+<div id="loginmsg" class="err" style="margin-top:8px"></div></div></div>
+
+<div id="app" style="display:none">
+<div class="row" style="justify-content:space-between"><div><h1>FWEmby</h1>
+<div class="hint">把 Forward 资源模块伪装成 Emby，任何支持 Emby 的播放器可直接播放</div></div>
+<button class="ghost" onclick="logout()">退出</button></div>
+
+<div class="card"><h2>连接信息</h2>
+<div id="conn"></div></div>
+
+<div class="card"><h2>版本与在线更新</h2>
+<div class="row"><div>当前版本 <b id="curver"></b></div><div class="hint" id="updmsg"></div></div>
+<div class="row" style="margin-top:10px"><button class="ghost" onclick="checkUpdate()">检查更新</button>
+<button onclick="startUpdate()" id="updbtn" style="display:none">立即更新</button></div>
+<div id="updbar" style="display:none;margin-top:10px">
+ <div style="height:7px;background:#0d1117;border:1px solid var(--line);border-radius:99px;overflow:hidden">
+  <div id="updfill" style="height:100%;width:0;background:var(--blue);transition:width .4s"></div></div>
+ <div class="hint" style="margin-top:6px" id="updphase"></div>
+ <pre id="updlog" style="display:none"></pre></div>
+<div class="hint" style="margin-top:8px">更新在独立助手进程里执行：下载 → 校验 → 备份 → 替换 → 重启 → 健康检查，失败自动回滚。关页面不影响。</div>
+</div>
+
+<div class="card"><h2>添加 Forward 模块</h2>
+<div class="row"><input id="srcUrl" placeholder="模块 JS 地址 https://..." style="flex:1">
+<button onclick="addSourceUrl()">从 URL 添加</button></div>
+<div style="height:8px"></div>
+<div class="row"><input id="srcName" placeholder="文件名（可选）" style="flex:1">
+<button class="ghost" onclick="document.getElementById('srcFile').click()">选择本地 .js</button>
+<input id="srcFile" type="file" accept=".js" style="display:none" onchange="addSourceFile(this)"></div>
+<div style="height:8px"></div>
+<textarea id="srcPaste" placeholder="或直接粘贴模块 JS 源码（WidgetMetadata = {...}）"></textarea>
+<div class="row" style="margin-top:8px"><button onclick="addSourcePaste()">粘贴添加</button></div>
+<div id="srcMsg" class="hint"></div>
+</div>
+
+<div class="card"><h2>已加载模块</h2><div id="widgets"></div></div>
+
+<div class="card"><h2>库映射（每个模块 = 一个 Emby 库）</h2>
+<div class="tblwrap"><table><thead><tr><th>库名</th><th>模块</th><th>类型</th><th>参数</th><th>启用</th><th></th></tr></thead>
+<tbody id="libs"></tbody></table></div>
+<div class="hint" style="margin-top:8px">点「预览」可实测该模块是否能出数据；参数是该模块的默认参数（JSON）。</div></div>
+
+<div class="card"><h2>Emby 账号</h2>
+<table><thead><tr><th>用户名</th><th>ID</th><th></th></tr></thead><tbody id="users"></tbody></table>
+<div class="row" style="margin-top:10px"><input id="nu" placeholder="用户名"><input id="np" type="password" placeholder="密码">
+<button onclick="addUser()">创建</button></div>
+<div id="userMsg" class="hint"></div></div>
+
+<div class="card"><h2>面板密码</h2>
+<div class="row"><input id="op" type="password" placeholder="原密码"><input id="nwp" type="password" placeholder="新密码">
+<button class="ghost" onclick="changePw()">修改</button></div><div id="pwMsg" class="hint"></div></div>
+</div></div>
+
+<script>
+const $=s=>document.querySelector(s);
+const api=async(path,opt)=>{const r=await fetch(path,opt&&opt.body?{method:opt.method||'POST',headers:{'content-type':'application/json'},body:JSON.stringify(opt.body)}:(opt||{}));
+ const j=await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error||j.ErrorMessage||r.status); return j;};
+let S={};
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function login(){try{await api('/api/panel/login',{body:{password:$('#pw').value}});boot();}catch(e){$('#loginmsg').textContent=e.message}}
+async function logout(){await api('/api/panel/logout',{method:'POST'});location.reload()}
+async function boot(){
+ try{S=await api('/api/panel/state');}catch(e){$('#login').style.display='block';return}
+ $('#login').style.display='none';$('#app').style.display='block';
+ renderUpdate(S.update);
+ $('#conn').innerHTML='<div class="mono">服务器地址（Emby）：'+esc(S.server.embyUrl)+'</div>'+
+  '<div class="hint" style="margin-top:6px">播放器里选「Emby / 媒体服务器」，填上面地址，用下方账号登录。版本 '+esc(S.server.version)+'</div>';
+ $('#widgets').innerHTML=(S.widgets.length?S.widgets:[]).map(w=>'<div style="margin-bottom:8px"><b>'+esc(w.title)+'</b> <span class="tag">'+esc(w.id)+'</span> <span class="tag">v'+esc(w.version)+'</span>'+
+  '<div class="mono" style="margin-top:4px">'+ (w.modules||[]).map(m=>esc(m.id)+(m.type?' ('+esc(m.type)+')':'')).join('、') +'</div></div>').join('')||'<div class="hint">还没有模块，先在上面添加</div>';
+ $('#libs').innerHTML=(S.libraries||[]).map(l=>'<tr><td><input class="lname" value="'+esc(l.name)+'" onchange="setLib(\\''+l.key+'\\',{name:this.value})" style="width:100%"></td>'+
+  '<td class="mono">'+esc(l.moduleId)+'</td><td><select onchange="setLib(\\''+l.key+'\\',{collection:this.value})">'+
+   ['movies','tvshows','mixed'].map(c=>'<option value="'+c+'"'+(l.collection===c?' selected':'')+'>'+c+'</option>').join('')+'</select></td>'+
+  '<td><input class="lparam" value="'+esc(JSON.stringify(l.params||{}))+'" onchange="setLib(\\''+l.key+'\\',{params:this.value})"></td>'+
+  '<td><input type="checkbox" '+(l.enabled!==false?'checked':'')+' onchange="setLib(\\''+l.key+'\\',{enabled:this.checked})"></td>'+
+  '<td><button class="ghost" onclick="preview(\\''+l.key+'\\')">预览</button></td></tr>').join('');
+ $('#users').innerHTML=(S.users||[]).map(u=>'<tr><td>'+esc(u.username)+'</td><td class="mono">'+esc(u.id)+'</td>'+
+  '<td><button class="danger" onclick="delUser(\\''+u.id+'\\')">删除</button></td></tr>').join('')||'<tr><td colspan="3" class="hint">还没有账号，创建一个给播放器用</td></tr>';
+ const s=(S.sources||[]).map(x=>'<span class="tag" style="margin-right:6px">'+esc(x.file)+' <a href="#" onclick="delSource(\\''+esc(x.file)+'\\');return false" style="color:var(--red)">×</a></span>').join('');
+ $('#srcMsg').innerHTML=s;
+}
+async function addSourceUrl(){const u=$('#srcUrl').value.trim();if(!u)return;$('#srcMsg').textContent='下载中…';
+ try{const r=await api('/api/panel/sources',{body:{url:u}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+function addSourceFile(inp){const f=inp.files[0];if(!f)return;const rd=new FileReader();
+ rd.onload=async()=>{try{const r=await api('/api/panel/sources',{body:{name:f.name,content:rd.result}});$('#srcMsg').textContent='已添加 '+r.title;boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}};rd.readAsText(f)}
+async function addSourcePaste(){const c=$('#srcPaste').value.trim();if(!c)return;
+ try{const r=await api('/api/panel/sources',{body:{name:$('#srcName').value||'pasted',content:c}});$('#srcMsg').textContent='已添加 '+r.title;$('#srcPaste').value='';boot()}catch(e){$('#srcMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function delSource(f){if(!confirm('删除模块 '+f+' ?'))return;await api('/api/panel/sources?file='+encodeURIComponent(f),{method:'DELETE'});boot()}
+async function setLib(key,patch){try{await api('/api/panel/libraries',{body:{key,...patch}});S=await api('/api/panel/state');}catch(e){alert(e.message)}}
+async function preview(key){try{const r=await api('/api/panel/preview',{body:{key,page:1}});alert('耗时 '+r.elapsedMs+'ms，共 '+r.count+' 条\\n\\n'+JSON.stringify(r.items.slice(0,3),null,1).slice(0,1200))}catch(e){alert('失败: '+e.message)}}
+async function addUser(){try{const r=await api('/api/panel/users',{body:{username:$('#nu').value,password:$('#np').value}});$('#userMsg').textContent='已创建 '+r.username;boot()}catch(e){$('#userMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function delUser(id){if(!confirm('删除该账号?'))return;await api('/api/panel/users?id='+id,{method:'DELETE'});boot()}
+async function changePw(){try{await api('/api/panel/password',{body:{old:$('#op').value,new:$('#nwp').value}});$('#pwMsg').textContent='已修改'}catch(e){$('#pwMsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+let updTimer=null;
+function renderUpdate(u){
+ if(!u)return;
+ $('#curver').textContent=u.current+(u.remote?' → '+u.remote:'');
+ if(u.running){
+   $('#updbar').style.display='block';$('#updbtn').style.display='none';
+   $('#updfill').style.width=(u.percent||0)+'%';
+   $('#updphase').textContent=(u.phase||'')+' · '+(u.message||'')+' · '+(u.percent||0)+'%';
+   if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-12).join('\n');}
+   if(!updTimer)updTimer=setInterval(pollUpdate,1500);
+ }else{
+   if(updTimer){clearInterval(updTimer);updTimer=null;}
+   if(u.status==='success'||u.status==='done'){
+     $('#updbar').style.display='block';$('#updfill').style.width='100%';
+     $('#updphase').innerHTML='<span class="ok">已更新到 '+esc(u.message||u.resultVersion||'')+'</span>';
+     if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-8).join('\n');}
+   }else if(u.status==='failed'){
+     $('#updbar').style.display='block';
+     $('#updphase').innerHTML='<span class="err">'+esc(u.message||'更新失败')+'</span>';
+     if(u.log&&u.log.length){$('#updlog').style.display='block';$('#updlog').textContent=u.log.slice(-10).join('\n');}
+   }
+   $('#updbtn').style.display=u.hasUpdate?'inline-block':'none';
+   $('#updmsg').textContent=u.hasUpdate?('发现新版本，可更新'):(u.remote?'已是最新':'');
+ }
+}
+async function pollUpdate(){try{const u=await api('/api/panel/update/status');renderUpdate(u);}catch(e){}}
+async function checkUpdate(){$('#updmsg').textContent='检查中…';
+ try{const u=await api('/api/panel/update/check',{body:{}});renderUpdate(u);$('#updmsg').textContent=u.hasUpdate?'发现 '+u.remote:'已是最新'}catch(e){$('#updmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>'}}
+async function startUpdate(){if(!confirm('立即更新并重启服务？正在播放的会话会断开。'))return;
+ try{await api('/api/panel/update/start',{body:{}});$('#updbtn').style.display='none';pollUpdate();}catch(e){alert(e.message)}}
+boot();
+setTimeout(()=>{if(S&&S.update)renderUpdate(S.update)},300);
+</script></body></html>`;
+
+module.exports = { handle, panelAuthed };

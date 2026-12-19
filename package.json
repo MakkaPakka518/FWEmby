@@ -1,0 +1,10 @@
+{
+  "name": "fwemby",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "把 Forward 模块（资源站）伪装成 Emby 服务",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js" },
+  "engines": { "node": ">=18" }
+}
