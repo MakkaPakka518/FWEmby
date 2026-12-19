@@ -108,7 +108,7 @@ function startUpdate({ dataDir, currentVersion: ver, port, installDir }) {
   fs.mkdirSync(txdir, { recursive: true });
   fs.writeFileSync(path.join(txdir, 'run.json'), JSON.stringify({
     repo: REPO, commit: st.commit, targetVersion: st.remoteVersion,
-    dataDir, installDir: installDir || path.join(__dirname, '..'), port: port || 8096,
+    dataDir, installDir: installDir || path.join(__dirname, '..'), port: port || 6789,
     currentVersion: ver,
   }, null, 2));
 

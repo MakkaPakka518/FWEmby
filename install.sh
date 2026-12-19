@@ -2,10 +2,10 @@
 # FWEmby 一键安装脚本
 #   curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FWEmby/main/install.sh | bash
 # 锁定到发布 tag（vX.Y.Z），校验 SHA256SUMS，安装 systemd 低权限服务，写 .env。
-# 交互：询问端口与面板管理密码（不是 Emby 账号密码）。
-# 非交互：FWEMBY_PORT=8096 FWEMBY_PANEL_PASSWORD=xxx bash install.sh
+# 交互：询问部署端口（默认 6789）与网站管理密码（不是 Emby 账号密码）。
+# 非交互：FWEMBY_PORT=6789 FWEMBY_PANEL_PASSWORD=xxx bash install.sh
 # 只看计划：bash install.sh --dry-run
-# 指定版本：FWEMBY_VERSION=1.0.2 bash install.sh
+# 指定版本：FWEMBY_VERSION=1.0.4 bash install.sh
 set -euo pipefail
 
 REPO="MakkaPakka518/FWEmby"
@@ -16,20 +16,24 @@ cleanup() { [ -n "$TMP" ] && rm -rf "$TMP" || true; }
 trap cleanup EXIT
 DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+DEFAULT_PORT=6789
 
 say() { printf '%s\n' "$*"; }
 die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 
+has_tty() {
+  { true < /dev/tty; } 2>/dev/null
+}
 ask() {
   local prompt="$1" def="${2:-}" ans=""
-  if [ -n "${FWEMBY_NONINTERACTIVE:-}" ] || [ ! -r /dev/tty ]; then echo "$def"; return; fi
+  if [ -n "${FWEMBY_NONINTERACTIVE:-}" ] || ! has_tty; then echo "$def"; return; fi
   printf '%s' "$prompt" > /dev/tty
   IFS= read -r ans < /dev/tty || ans=""
   echo "${ans:-$def}"
 }
 ask_secret() {
   local prompt="$1" ans=""
-  if [ ! -r /dev/tty ]; then echo ""; return; fi
+  if ! has_tty; then echo ""; return; fi
   printf '%s' "$prompt" > /dev/tty
   IFS= read -r -s ans < /dev/tty || ans=""
   printf '\n' > /dev/tty
@@ -37,7 +41,13 @@ ask_secret() {
 }
 
 EXISTING_ENV=""
-[ -f "$INSTALL_DIR/.env" ] && EXISTING_ENV="$INSTALL_DIR/.env"
+EXISTING_PORT=""
+EXISTING_PANEL_PASSWORD=""
+if [ -f "$INSTALL_DIR/.env" ]; then
+  EXISTING_ENV="$INSTALL_DIR/.env"
+  EXISTING_PORT="$(grep -E '^FWEMBY_PORT=' "$EXISTING_ENV" | cut -d= -f2- || true)"
+  EXISTING_PANEL_PASSWORD="$(grep -E '^FWEMBY_PANEL_PASSWORD=' "$EXISTING_ENV" | cut -d= -f2- || true)"
+fi
 
 PORT="${FWEMBY_PORT:-}"
 PANEL_PASSWORD="${FWEMBY_PANEL_PASSWORD:-}"
@@ -49,28 +59,39 @@ if [ -z "$RELEASE_VERSION" ]; then
 fi
 case "$RELEASE_VERSION" in
   [0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FWEMBY_VERSION=1.0.2 后重试" ;;
+  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FWEMBY_VERSION=1.0.4 后重试" ;;
 esac
 RELEASE_TAG="v$RELEASE_VERSION"
 
 if [ -n "$EXISTING_ENV" ] && [ -z "$PORT" ] && [ -z "$PANEL_PASSWORD" ]; then
   say "检测到已有安装 ($INSTALL_DIR)，将升级程序到 $RELEASE_TAG，保留 data/ 与 widgets/ 及原配置。"
-  PORT="$(grep -E '^FWEMBY_PORT=' "$EXISTING_ENV" | cut -d= -f2- || true)"
+  PORT="${EXISTING_PORT:-$DEFAULT_PORT}"
+  PANEL_PASSWORD="$EXISTING_PANEL_PASSWORD"
 else
-  [ -z "$PORT" ] && PORT="$(ask '开放端口 [8096]: ' 8096)"
+  # 已安装用户只覆盖其中一个配置项时，另一个沿用原 .env，避免被误清空
+  if [ -n "$EXISTING_ENV" ]; then
+    [ -z "$PORT" ] && PORT="${EXISTING_PORT:-$DEFAULT_PORT}"
+    [ -z "$PANEL_PASSWORD" ] && PANEL_PASSWORD="$EXISTING_PANEL_PASSWORD"
+  fi
+  if [ -z "$PORT" ]; then
+    PORT="$(ask "部署端口 [默认 $DEFAULT_PORT，直接回车使用]: " "$DEFAULT_PORT")"
+  fi
   case "$PORT" in (*[!0-9]*|'') die "端口必须是数字: $PORT";; esac
   if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then die "端口超出范围: $PORT"; fi
   if [ -z "$PANEL_PASSWORD" ]; then
+    if [ -n "${FWEMBY_NONINTERACTIVE:-}" ] || ! has_tty; then
+      die "非交互部署请设置 FWEMBY_PANEL_PASSWORD='你的网站管理密码'"
+    fi
     while :; do
-      PANEL_PASSWORD="$(ask_secret '面板管理密码（进 ip:端口/panel 用，不是 Emby 账号密码）: ')"
-      [ -n "$PANEL_PASSWORD" ] || { say "面板管理密码不能为空"; continue; }
+      PANEL_PASSWORD="$(ask_secret '网站管理密码（登录面板/网站用，不是 Emby 播放账号密码）: ')"
+      if [ -z "$PANEL_PASSWORD" ]; then say "网站管理密码不能为空"; continue; fi
       CONFIRM="$(ask_secret '再输一次确认: ')"
       [ "$PANEL_PASSWORD" = "$CONFIRM" ] && break
-      say "两次输入不一致，重来"
+      say "两次输入不一致，请重新输入"
     done
   fi
 fi
-[ -n "$PORT" ] || PORT=8096
+[ -n "$PORT" ] || PORT="$DEFAULT_PORT"
 
 NODE_BIN=""
 if command -v node >/dev/null 2>&1; then
@@ -83,8 +104,8 @@ say ""
 say "== FWEmby 安装计划 =="
 say "安装目录: $INSTALL_DIR"
 say "发布版本: $RELEASE_TAG（校验 SHA256）"
-say "开放端口: $PORT"
-say "面板密码: 已设置（不在此显示）"
+say "部署端口: $PORT"
+say "网站管理密码: 已设置（不在此显示）"
 say "运行用户: $SERVICE_USER（systemd 低权限运行）"
 say "Node: ${NODE_BIN:-未找到 >=18，将自动安装 Node 24 到 $INSTALL_DIR/node}"
 say "服务托管: $(command -v systemctl >/dev/null 2>&1 && echo systemd || echo 'nohup（无 systemd）')"
@@ -149,9 +170,7 @@ rm -rf "$TMP"; TMP=""
 
 # 配置
 if [ -z "$EXISTING_ENV" ] || [ -n "${FWEMBY_PORT:-}" ] || [ -n "${FWEMBY_PANEL_PASSWORD:-}" ]; then
-  if [ -n "$EXISTING_ENV" ]; then
-    [ -z "${FWEMBY_PANEL_PASSWORD:-}" ] && PANEL_PASSWORD="$(grep -E '^FWEMBY_PANEL_PASSWORD=' "$EXISTING_ENV" | cut -d= -f2- || true)"
-  fi
+  [ -n "$PANEL_PASSWORD" ] || PANEL_PASSWORD="$EXISTING_PANEL_PASSWORD"
   [ -n "$PANEL_PASSWORD" ] || PANEL_PASSWORD="$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 18)"
   $SUDO tee "$INSTALL_DIR/.env" >/dev/null <<EOF
 FWEMBY_PORT=$PORT
@@ -250,7 +269,7 @@ fi
 IP="$(curl -fsS -m 4 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '你的VPSIP')"
 say ""
 say "== 安装完成（v$RELEASE_VERSION）=="
-say "面板: http://$IP:$PORT/panel  （用刚才设置的面板管理密码登录）"
+say "面板: http://$IP:$PORT/panel  （用刚才设置的网站管理密码登录）"
 say "Emby: http://$IP:$PORT  （Infuse/VidHub/SenPlayer/Rex 里添加，账号在面板里创建）"
 say "首次默认账号 admin/admin，请进面板改掉或另建一个。"
 say "公网部署强烈建议套 HTTPS 反向代理（Caddy/Nginx）。"

@@ -1,6 +1,6 @@
 'use strict';
 // FWEmby：把 Forward 的资源模块伪装成 Emby 服务
-// node src/server.js [--port 8096]
+// node src/server.js [--port 6789]
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -12,7 +12,7 @@ const panel = require('./panel');
 
 const argv = process.argv.slice(2);
 function arg(n, d) { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; }
-const PORT = Number(arg('port', process.env.FWEMBY_PORT || 8096));
+const PORT = Number(arg('port', process.env.FWEMBY_PORT || 6789));
 const HOST = arg('host', process.env.FWEMBY_HOST || '0.0.0.0');
 const updater = require('./updater');
 const VERSION = updater.currentVersion(path.join(__dirname, '..')) || require('../package.json').version || '0.0.0';

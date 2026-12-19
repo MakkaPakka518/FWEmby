@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const COOKIE = 'fwemby_panel';
-const PORT_OF = (req) => (req && req.socket && req.socket.localPort) || 8096;
+const PORT_OF = (req) => (req && req.socket && req.socket.localPort) || 6789;
 const TOKEN_FILE = path.join(__dirname, '..', 'data', 'panel-token');
 let panelToken = null;
 function currentToken() {

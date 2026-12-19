@@ -20,12 +20,17 @@
 curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FWEmby/main/install.sh | bash
 ```
 
-脚本会锁定到带 `SHA256SUMS` 的发布 tag，校验后安装到 `/opt/fwemby`，缺 Node 时自动装 Node 24；
-交互询问两件事：**开放端口**（默认 8096）、**面板管理密码**（面板登录用，不是 Emby 账号密码）。
+脚本会锁定到带 `SHA256SUMS` 的发布 tag，校验后安装到 `/opt/fwemby`，缺 Node 时自动装 Node 24。
 
-- 非交互：`FWEMBY_PORT=8096 FWEMBY_PANEL_PASSWORD=xxx bash install.sh`
+默认可交互询问两项配置（直接回车使用默认端口）：
+- **部署端口**：默认 `6789`，支持输入 `1-65535` 的自定义端口
+- **网站管理密码**：登录面板/网站用（不是 Emby 播放账号密码），需输入两次确认
+
+已有安装直接重跑脚本会保留原端口、密码与 `data/`；也可以用环境变量指定其中任意一项覆盖原配置。
+
+- 非交互：`FWEMBY_PORT=6789 FWEMBY_PANEL_PASSWORD=xxx bash install.sh`
 - 只看计划：`bash install.sh --dry-run`
-- 指定版本：`FWEMBY_VERSION=1.0.2 bash install.sh`
+- 指定版本：`FWEMBY_VERSION=1.0.4 bash install.sh`
 
 装完打开 `http://IP:端口/panel`：
 
@@ -51,7 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FWEmby/main/install.s
 ## Docker
 
 ```bash
-FWEMBY_PANEL_PASSWORD='强密码' docker compose up -d --build
+FWEMBY_PORT=6789 FWEMBY_PANEL_PASSWORD='强密码' docker compose up -d --build
+# 自定义端口：FWEMBY_PORT=9000 FWEMBY_PANEL_PASSWORD='强密码' docker compose up -d --build
 ```
 
 容器内 entrypoint 会循环拉起 node，面板更新替换文件后能自动生效；
@@ -61,7 +67,7 @@ FWEMBY_PANEL_PASSWORD='强密码' docker compose up -d --build
 
 ```caddy
 fwemby.example.com {
-  reverse_proxy 127.0.0.1:8096
+  reverse_proxy 127.0.0.1:6789
 }
 ```
 
@@ -71,10 +77,10 @@ fwemby.example.com {
 ```bash
 cd fwemby   # 或 /opt/fwemby
 node src/init.js                 # 首次：扫描 widgets/、生成 sources/libraries、建 admin/admin
-node src/server.js --port 8096
+node src/server.js --port 6789
 ```
 
-面板：`http://<ip>:8096/panel`，密码在启动日志 `panel password: xxx`，可用环境变量固定：
+面板：`http://<ip>:6789/panel`，密码在启动日志 `panel password: xxx`，可用环境变量固定：
 
 ```bash
 FWEMBY_PANEL_PASSWORD=你的密码 TMDB_API_KEY=xxx node src/server.js
@@ -91,7 +97,7 @@ docker compose up -d --build
 | 项 | 值 |
 |---|---|
 | 类型 | Emby / 媒体服务器 |
-| 地址 | `http://<ip>:8096`（带 `/emby` 也可以） |
+| 地址 | `http://<ip>:6789`（带 `/emby` 也可以） |
 | 账号 | 面板 → 「Emby 账号」里创建的（默认 `admin/admin`，**记得改**） |
 
 ## 模块要求

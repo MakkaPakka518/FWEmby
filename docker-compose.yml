@@ -2,8 +2,9 @@ services:
   fwemby:
     build: .
     container_name: fwemby
-    ports: ["8096:8096"]
+    ports: ["${FWEMBY_PORT:-6789}:${FWEMBY_PORT:-6789}"]
     environment:
+      - FWEMBY_PORT=${FWEMBY_PORT:-6789}
       - FWEMBY_PANEL_PASSWORD=${FWEMBY_PANEL_PASSWORD:-}
       - TMDB_API_KEY=${TMDB_API_KEY:-}
     volumes:

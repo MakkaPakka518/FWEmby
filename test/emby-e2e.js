@@ -1,6 +1,6 @@
 'use strict';
 // Emby 协议端到端自检：客户端视角走一遍 Infuse/SenPlayer 的调用路径
-const BASE = process.env.BASE || 'http://127.0.0.1:8096';
+const BASE = process.env.BASE || 'http://127.0.0.1:6789';
 const U = process.env.FWEMBY_USER || 'admin';
 const P = process.env.FWEMBY_PASS || 'admin';
 
